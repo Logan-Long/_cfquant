@@ -229,8 +229,8 @@ def test_batch_first_launch_has_visible_progress_without_real_install_or_qmt(tmp
     folder = tmp_path / '首次启动 & test'
     folder.mkdir()
     shutil.copyfile(ROOT / 'start_cfquant.bat', folder / 'start_cfquant.bat')
-    (folder / 'cfquant_admin.ps1').write_text('exit 0\n', encoding='ascii')
-    (folder / 'cfquant').mkdir()
+    (folder / 'cfquant/launcher').mkdir(parents=True)
+    (folder / 'cfquant/launcher/cfquant_admin.ps1').write_text('exit 0\n', encoding='ascii')
     shutil.copyfile(HELPER, folder / 'cfquant/_startup_progress.py')
     (folder / 'cfquant/_editable_install.py').write_text(
         "print('[CFQUANT_STARTUP] {\"message\":\"INSTALL_FIXTURE\"}')\n", encoding='ascii')

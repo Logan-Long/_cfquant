@@ -16,7 +16,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-HELPER = ROOT / 'cfquant_admin.ps1'
+HELPER = ROOT / 'cfquant/launcher/cfquant_admin.ps1'
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='Windows administrator launch')
 
 
@@ -158,7 +158,8 @@ def test_batch_exits_before_side_effects_after_denied_or_delegated_elevation(tmp
     shutil.copyfile(ROOT / script.name, script)
     # Simulate the helper result only in this isolated copy. Production scripts
     # always check the process token; there is no environment-based bypass.
-    (tmp_path / 'cfquant_admin.ps1').write_text('exit %s\n' % helper_exit, encoding='ascii')
+    (tmp_path / 'cfquant/launcher').mkdir(parents=True)
+    (tmp_path / 'cfquant/launcher/cfquant_admin.ps1').write_text('exit %s\n' % helper_exit, encoding='ascii')
     if name == 'restart':
         (tmp_path / 'stop_cfquant.bat').write_text('@echo off\necho bad > stopped.txt\n', encoding='ascii')
     result = subprocess.run(['cmd.exe', '/d', '/c', str(script), '--no-pause'],
@@ -195,11 +196,11 @@ def test_start_refuses_healthy_but_unprivileged_existing_service(tmp_path, start
     script = tmp_path / 'start_cfquant.bat'
     shutil.copyfile(ROOT / script.name, script)
     # Bypass installation and simulate a listener whose token cannot be used.
-    (tmp_path / 'cfquant_admin.ps1').write_text(
+    (tmp_path / 'cfquant/launcher').mkdir(parents=True)
+    (tmp_path / 'cfquant/launcher/cfquant_admin.ps1').write_text(
         "param($Mode, $ScriptPath, $LaunchMode, $Port)\n"
         "if ($Mode -eq 'VerifyService') { Write-Host 'UNPRIVILEGED_SERVICE'; exit 1 }; exit 0\n",
         encoding='ascii')
-    (tmp_path / 'cfquant').mkdir()
     shutil.copyfile(ROOT / 'cfquant/_startup_progress.py', tmp_path / 'cfquant/_startup_progress.py')
     (tmp_path / 'cfquant' / '_editable_install.py').write_text('raise SystemExit(0)\n', encoding='ascii')
     (tmp_path / 'cfquant_web_server.py').write_text("raise RuntimeError('Must not launch a second service')\n", encoding='ascii')
@@ -225,6 +226,6 @@ def test_start_refuses_healthy_but_unprivileged_existing_service(tmp_path, start
 def test_hidden_batch_sets_no_prompt_without_changing_exit_status(tmp_path):
     script = tmp_path / 'hidden.bat'
     script.write_text('@echo off\nif "%CFQUANT_ADMIN_NO_PROMPT%"=="1" exit /b 7\nexit /b 9\n', encoding='ascii')
-    result = subprocess.run(['cscript.exe', '//nologo', str(ROOT / 'run_hidden_batch.vbs'), str(script)],
+    result = subprocess.run(['cscript.exe', '//nologo', str(ROOT / 'cfquant/launcher/run_hidden_batch.vbs'), str(script)],
                             env=clean_env(), capture_output=True, timeout=10)
     assert result.returncode == 7, result.stdout + result.stderr

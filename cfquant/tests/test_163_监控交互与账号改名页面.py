@@ -1,11 +1,11 @@
-"""Runtime selection, chart inspection and display-only saving in the browser."""
+"""Runtime selection, chart inspection and binding edits in the browser."""
 from pathlib import Path
 from cfquant.tests.test_133_教程阅读器与Python接口导航 import browser, page, frontend_url, open_app, expect
 from cfquant.tests.test_151_交易监控页面 import runtime_history
 from cfquant.trading_monitor import TradingMonitor
 
 
-def test_rename_does_not_rebind(page, frontend_url):
+def test_rename_requires_rebind(page, frontend_url):
     row = dict(account_key='one:STOCK:paper', account_id='paper', account_type='STOCK',
         bridge_id='one', display_name='旧名称', mode='lite', qmt_dir='C:/QMT', enabled=True,
         qmt_auto_login={'enabled': False}, qmt_vm={'disable_vm': False, 'inject_mac': False})
@@ -14,9 +14,11 @@ def test_rename_does_not_rebind(page, frontend_url):
     def save(route):
         body = route.request.post_data_json
         saved.append(body)
-        updated = dict(row, display_name=body['display_name'])
+        updated = dict(row, **body)
         route.fulfill(json={'ok':True, 'data':{'account':updated, 'account_configs':{row['account_key']:updated}, 'account_pairs':{row['account_key']:updated}}})
-    page.route('**/api/account-config/display', save)
+    page.route('**/api/qmt/processes?*', lambda route: route.fulfill(json={'ok': True, 'data': {
+        'qmt_dir': row['qmt_dir'], 'running': True, 'pids': [123]}}))
+    page.route('**/api/account-config', save)
     page.evaluate('key => openBindingDialog({accountKey:key})', row['account_key'])
     expect(page.locator('#bindingDisplayName')).to_have_attribute('required', '')
     page.get_by_role('button', name='账号名称填写说明').click()
@@ -27,9 +29,14 @@ def test_rename_does_not_rebind(page, frontend_url):
     assert saved == []
     page.locator('#bindingForm [name=display_name]').fill('新名称')
     page.locator('#bindingForm [type=submit]').click()
+    page.locator('#bindingQmtProcessCancelBtn').click()
+    assert not saved
+    page.locator('#bindingForm [type=submit]').click()
+    page.locator('#bindingQmtProcessStopContinueBtn').click()
     expect(page.locator('#bindingDialogOverlay')).not_to_be_visible()
-    assert saved == [{'account_key':row['account_key'], 'display_name':'新名称'}]
-    assert not any(path in ('/api/account-config', '/api/qmt/processes/stop', '/api/qmt/processes/start') for _,path in requests)
+    assert len(saved) == 1 and saved[0]['auto_close_qmt'] is True
+    assert saved[0]['display_name'] == '新名称' and saved[0]['bridge_id'] == 'one'
+    assert not any(path == '/api/account-config/display' for _, path in requests)
     assert not page.locator('#bindingQmtProcessOverlay').is_visible()
     assert errors == []
 

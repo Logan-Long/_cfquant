@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 if __package__:
-    from .qmt_dependencies import FRIDA_REQUIREMENT, FRIDA_VERSION, report_startup_dependencies
+    from .qmt_dependencies import report_startup_dependencies
 else:
     # The Windows launcher executes this file by path (``python
     # cfquant\\_editable_install.py``), so Python puts the package directory on
@@ -23,7 +23,7 @@ else:
     _PROJECT_ROOT = Path(__file__).resolve().parent.parent
     if str(_PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(_PROJECT_ROOT))
-    from cfquant.qmt_dependencies import FRIDA_REQUIREMENT, FRIDA_VERSION, report_startup_dependencies
+    from cfquant.qmt_dependencies import report_startup_dependencies
 
 
 PACKAGE_NAME = "cfquant"
@@ -51,11 +51,12 @@ def _hidden_subprocess_kwargs():
     except Exception:
         pass
     return kwargs
-DEFAULT_PIP_INDEX_URL = "https://pypi.org/simple"
+DEFAULT_PIP_INDEX_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
 DEFAULT_PIP_INDEX_URLS = (
     DEFAULT_PIP_INDEX_URL,
     "https://mirrors.aliyun.com/pypi/simple",
-    "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "https://cfquant.org/wheels/simple/",
+    "https://pypi.org/simple",
 )
 PIP_INDEX_URL_ENV = "CFQUANT_PIP_INDEX_URL"
 INSTALLED_CHECK_CODE = (
@@ -131,6 +132,8 @@ def _pip_install_commands(command):
 
 
 def _pip_source_label(command):
+    if "--no-index" in command and "--find-links" in command:
+        return "local wheelhouse"
     if "--index-url" not in command:
         return "pip configuration"
     value = urlsplit(command[command.index("--index-url") + 1])
@@ -190,7 +193,7 @@ def source_install_args(project_root, python_exe=None, no_deps=False):
     return command
 
 
-def requirements_install_args(project_root, python_exe=None):
+def requirements_install_args(project_root, python_exe=None, packages=None):
     """Build the pip command used to install the project's runtime dependencies."""
     command = [
         python_exe or sys.executable,
@@ -201,7 +204,7 @@ def requirements_install_args(project_root, python_exe=None):
         "--no-input",
     ]
     command.extend(pip_index_args())
-    command.extend(["-r", "requirements.txt"])
+    command.extend(packages if packages is not None else ["-r", "requirements.txt"])
     return command
 
 
@@ -280,6 +283,14 @@ def _run_pip_attempt(
 def _run_pip_with_sources(command, project_root, timeout=180.0, output_limit=6000, subprocess_kwargs=None):
     """Retry index/network failures sequentially, preserving build errors and exit status."""
     commands = _pip_install_commands(command)
+    cache = os.path.join(project_root, 'wheelhouse')
+    if (len(commands) > 1 and not any(name in os.environ for name in (
+            'CFQUANT_PIP_INDEX_URLS', PIP_INDEX_URL_ENV, 'PIP_INDEX_URL', 'PIP_NO_INDEX'))
+            and os.path.isdir(cache) and any(name.endswith('.whl') for name in os.listdir(cache))):
+        offline = list(commands[0])
+        position = offline.index('--index-url')
+        offline[position:position + 2] = ['--no-index', '--find-links', os.path.abspath(cache)]
+        commands.insert(0, offline)
     attempts, outputs = [], []
     for candidate in commands:
         label = _pip_source_label(candidate)
@@ -420,6 +431,69 @@ def _requirements_warning_output(requirements):
     )
 
 
+CALENDAR_PACKAGE = "pandas-market-calendars"
+
+
+def _dependency_inventory(requirements_file, python_exe):
+    probe = '''
+import json, sys
+from importlib import metadata
+from pathlib import Path
+try:
+    from packaging.requirements import Requirement
+except ImportError:
+    from pip._vendor.packaging.requirements import Requirement
+inventory = []
+for line in Path(sys.argv[1]).read_text(encoding="utf-8-sig").splitlines():
+    line = line.partition("#")[0].strip()
+    if not line:
+        continue
+    requirement = Requirement(line)
+    if requirement.marker and not requirement.marker.evaluate():
+        continue
+    try:
+        installed = metadata.version(requirement.name)
+    except metadata.PackageNotFoundError:
+        installed = None
+    requirement.marker = None
+    inventory.append((requirement.name, str(requirement), installed))
+print(json.dumps(inventory))
+'''
+    completed = subprocess.run(
+        [python_exe, "-c", probe, str(requirements_file)], cwd=str(neutral_check_cwd()),
+        env=python_environment(clear_pythonpath=True), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", timeout=10, check=True, **_hidden_subprocess_kwargs())
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def _calendar_upgrade(requirement, installed, python_exe, project_root):
+    try:
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+    except ImportError:
+        from pip._vendor.packaging.requirements import Requirement
+        from pip._vendor.packaging.version import Version
+    specifier = Requirement(requirement).specifier
+    current = Version(installed)
+    if any(item.operator == "==" and "*" not in item.version and current >= Version(item.version)
+           for item in specifier):
+        return None
+    startup_progress("正在检查交易日历库版本")
+    command = [python_exe, "-m", "pip", "index", "versions", CALENDAR_PACKAGE,
+               "--disable-pip-version-check", "--no-input", "--timeout", "2", "--retries", "0"]
+    check = _run_pip_attempt(command + pip_index_args(), project_root, timeout=4, output_limit=32000)
+    match = re.search(r"^Available versions:\s*([^\r\n]+)", check["output"], re.MULTILINE)
+    if not check["ok"] or not match:
+        print("[WARN] Calendar version check unavailable; keeping %s." % installed)
+        return None
+    versions = (Version(value.strip()) for value in match.group(1).split(","))
+    latest = max((version for version in versions if not version.is_prerelease and version in specifier),
+                 default=current)
+    if latest > current:
+        return "%s==%s" % (CALENDAR_PACKAGE, latest)
+    return None
+
+
 def run_requirements_install(
     project_root,
     python_exe=None,
@@ -427,7 +501,7 @@ def run_requirements_install(
     output_limit=6000,
     subprocess_kwargs=None,
 ):
-    """Install requirements.txt and return a serializable result."""
+    """Install missing requirements and only check the calendar for upgrades."""
     project_root = Path(project_root).resolve()
     requirements_file = project_root / "requirements.txt"
     result = {
@@ -451,10 +525,28 @@ def run_requirements_install(
         })
         return result
 
-    command = [str(item) for item in requirements_install_args(
-        project_root,
-        python_exe=python_exe,
-    )]
+    python_exe = result["python_executable"]
+    try:
+        inventory = _dependency_inventory(requirements_file, python_exe)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as error:
+        result.update(ok=False, message="Cannot inspect Python dependencies: %s" % type(error).__name__)
+        return result
+    packages = []
+    for name, requirement, installed in inventory:
+        if not installed:
+            packages.append(requirement)
+        elif name.lower().replace("_", "-") == CALENDAR_PACKAGE:
+            try:
+                upgrade = _calendar_upgrade(requirement, installed, python_exe, project_root)
+            except (ImportError, ValueError):
+                print("[WARN] Cannot compare calendar versions; keeping %s." % installed)
+                continue
+            if upgrade:
+                packages.append(upgrade)
+    if not packages:
+        result.update(skipped=True, message="No dependency installation needed")
+        return result
+    command = requirements_install_args(project_root, python_exe, packages)
     result.update({
         "attempted": True,
         "command": command,
@@ -737,32 +829,6 @@ def installed_package_version(python_exe=None):
     return completed.stdout.strip() if completed.returncode == 0 else ""
 
 
-def reconcile_startup_frida(project_root, python_exe):
-    """Repair version drift even when cfquant's own version did not change.
-
-    This launcher runs before Web/Frida loads. Failed optional repair must not
-    prevent manual QMT use; the native worker also checks before importing.
-    """
-    startup_progress("正在检查 QMT 自动登录组件")
-    report = report_startup_dependencies(python_exe) or {}
-    if os.environ.get("CFQUANT_QMT_AUTOMATION", "1").lower() in ("0", "false", "off"):
-        return
-    if not report.get("supported") or not report.get("packages"):
-        return
-    if report["packages"].get("frida") == FRIDA_VERSION:
-        return
-    print("[INFO] Installing QMT compatibility dependency: %s" % FRIDA_REQUIREMENT)
-    command = [python_exe, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-               "--timeout", "10", "--retries", "0"] + pip_index_args() + [FRIDA_REQUIREMENT]
-    try:
-        result = _run_pip_command(command, project_root, timeout=120)
-        if not result["ok"]:
-            raise RuntimeError(result.get("error") or "pip exit code %s" % result["returncode"])
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-        print("[WARN] Frida compatibility repair failed: %s. Web can continue; use manual QMT login." % error)
-    report_startup_dependencies(python_exe)
-
-
 def ensure_cfquant_installed(project_root, python_exe=None):
     startup_progress("正在核对项目版本和 Python 环境")
     project_root = Path(project_root).resolve()
@@ -791,13 +857,19 @@ def ensure_cfquant_installed(project_root, python_exe=None):
             return 1
     installed = installed_package_version(python_exe)
     print("cfquant installed=%s project=%s" % (installed or "missing", expected))
+    requirements = run_requirements_install(project_root, python_exe)
+    if not requirements["ok"]:
+        print("[WARN] %s" % requirements["message"], file=sys.stderr)
+        if not installed or requirements.get("pip_bootstrap_failed"):
+            return requirements["returncode"] or 1
+    no_deps = (project_root / "requirements.txt").is_file()
     if installed == expected:
         startup_progress("项目版本一致，跳过安装")
         print("Package versions match; skip installation.")
-        reconcile_startup_frida(project_root, python_exe)
+        report_startup_dependencies(python_exe)
         return 0
 
-    command = editable_install_args(project_root, python_exe)
+    command = editable_install_args(project_root, python_exe, no_deps=no_deps)
     startup_progress("准备安装项目 %s；首次运行或升级需要下载依赖" % expected)
     print("Installed %s version differs from the project; installing the current project source." % PACKAGE_NAME)
     print("Running: %s" % subprocess.list2cmdline(command))
@@ -810,7 +882,7 @@ def ensure_cfquant_installed(project_root, python_exe=None):
             % completed.returncode,
             file=sys.stderr,
         )
-        source_command = source_install_args(project_root, python_exe)
+        source_command = source_install_args(project_root, python_exe, no_deps=no_deps)
         print("Running fallback: %s" % subprocess.list2cmdline(source_command))
         completed = run(source_command, project_root)
         if completed.returncode != 0:
@@ -821,7 +893,7 @@ def ensure_cfquant_installed(project_root, python_exe=None):
         print("[ERROR] Installed cfquant version does not match the project after installation.", file=sys.stderr)
         return 1
     print("%s package is installed." % PACKAGE_NAME)
-    reconcile_startup_frida(project_root, python_exe)
+    report_startup_dependencies(python_exe)
     return 0
 
 

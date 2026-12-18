@@ -151,6 +151,51 @@ order_id = trader.order_stock(
 )
 ```
 
+## 按次查看查询和全推延迟
+
+把一个空字典传给关键字参数 `response_meta`。SDK 会重新填写这个字典，原有返回值和回调参数保持不变。并发查询和不同订阅各用一个字典。
+
+```python
+timing = {}
+positions = trader.query_stock_positions(account, response_meta=timing)
+print(timing["request_id"], timing["sdk"]["total_ms"])
+print(timing["center"], timing["qmt"])
+print(timing["qmt"].get("native_calls"))
+```
+
+支持 `query_stock_asset`、`query_stock_positions`、`query_stock_orders`、`query_stock_trades` 及其 `_async` 版本，还支持 `query_stock_position`、`query_stock_order`、`xtdata.get_full_tick`、`xtdata.get_market_data` 和 `xtdata.get_market_data_ex`。异步查询在结果回调前填好字典，计时从工作线程开始执行查询算起。旧桥接触发 K 线兼容重查时，`first_request` 保留首次 RPC 的信息。
+
+查询的 `*_at` 是 Unix 时间戳，单位为秒。耗时 `*_ms` 使用本机单调时钟，以毫秒计。跨机器相减前需要校时。下表各段有包含关系，直接读取 `sdk.total_ms` 即可获得调用总耗时。
+
+| 字段 | 采集位置 |
+| --- | --- |
+| `sdk.started_at`、`sdk.finished_at`、`sdk.total_ms` | SDK 查询入口到结果转换完成，包含 RPC。 |
+| `rpc.sent_at`、`rpc.received_at`、`rpc.total_ms` | SDK 提交发送、取得响应以及包含解码的 RPC 总耗时。 |
+| `center.received_at`、`dispatch_at`、`queue_ms` | 中心 A 收到请求、开始处理以及调度排队耗时。直连管道没有中心调度阶段。 |
+| `center.forward_at`、`response_received_at`、`reply_at`、`roundtrip_ms` | A 提交转发、收到 QMT 响应、准备回包，以及转发至收到响应的往返耗时。提交和准备时刻都早于实际写出完成。 |
+| `qmt.received_at`、`dequeued_at`、`receive_queue_ms` | 新版管道桥接读完请求帧、桥接取出请求以及从读帧到解析请求的耗时。没有管道读帧标记时，接收时间取桥接处理入口。 |
+| `qmt.dispatch_at`、`finished_at`、`encoded_at` | QMT 桥接开始执行、执行结束和结果主体编码完成。 |
+| `qmt.queue_ms`、`execute_ms`、`native_ms`、`native_calls` | 解析后排队、执行总耗时、原生调用累计耗时和各次调用明细。每次原生调用有起止时间、耗时和成功标记。 |
+
+合并查询时，`qmt.coalesced_request_id` 标识共用的执行。每个请求保留自己的接收时间，后到请求的接收时间可能晚于共用的执行开始时间。这里测到的是 QMT 进程内桥接和原生函数调用时间，券商服务器内部时序不在此范围内。
+
+完整字段需要 SDK、中心 A 和 QMT 桥接都加载新版代码。旧版可能只返回部分字段。整段缺失时查看该段的 `available` 和 `reason`，单个字段用 `.get()` 读取。超时的 `no_response` 表示 SDK 未收到回包，无法据此判断 QMT 是否执行。
+
+### 全推行情
+
+```python
+batch = {}
+
+def on_quote(quotes):
+    print(batch.get("qmt_callback_at_ms"), batch.get("qmt_push_at_ms"),
+          batch["received_at_ms"], batch.get("internal_latency_ms"))
+
+sub_id = xtdata.subscribe_whole_quote(["601222.SH"], on_quote, response_meta=batch)
+# 使用结束后调用 xtdata.unsubscribe_quote(sub_id)
+```
+
+全推沿用行情诊断的毫秒时间戳。每批回调前更新字典，分别记录 QMT 进入回调、准备推送和 SDK 进入回调的时间。常规编码在行情主体编码后记录推送时间，兼容编码在转换后、打包前记录。`internal_latency_ms` 是准备推送到 SDK 回调的时间差。旧桥接没有时间信息时仍交付行情。需要留存某一批时，在回调中执行 `snapshot = dict(batch)`。默认仅采样一只标的计算行情时间差，完整逐标的诊断可用 `cfquant.diagnostics.subscribe_whole_quote`。
+
 ## 默认路由
 
 默认 `CFQUANT_TRANSPORT=auto`，通常不需要手动调用 `configure()`。

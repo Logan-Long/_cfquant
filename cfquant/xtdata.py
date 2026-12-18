@@ -6,11 +6,13 @@ import time
 from .client import configure, get_client
 from .level2 import KLINE_PERIODS, l2_array, market_data_legacy_shape, normalize_market_data_result
 from .protocol import new_id
+from .rpc_timing import timed_sdk_call, timing_options
 
 
 _subscription_callbacks = {}
 
 
+@timed_sdk_call
 def get_market_data(
     field_list=[],
     stock_list=[],
@@ -20,6 +22,8 @@ def get_market_data(
     count=-1,
     dividend_type="none",
     fill_data=True,
+    *,
+    response_meta=None,
 ):
     """Read K-lines as field -> DataFrame (stock rows, time columns).
 
@@ -38,17 +42,22 @@ def get_market_data(
         "fill_data": fill_data,
     }
     client = get_client()
-    result = client.request("xtdata.get_market_data", params)
+    result = client.request("xtdata.get_market_data", params, **timing_options(response_meta))
     if period not in KLINE_PERIODS:
         return result
     normalized = normalize_market_data_result(result, period, field_list, stock_list)
     if normalized is not None:
         return normalized
     # Also support older running bridges until their QMT process is upgraded.
-    result = client.request("xtdata.get_market_data_ex", params)
+    if response_meta is not None:
+        first = dict(response_meta)
+        response_meta.clear()
+        response_meta["first_request"] = first
+    result = client.request("xtdata.get_market_data_ex", params, **timing_options(response_meta))
     return market_data_legacy_shape(result, period, field_list, stock_list)
 
 
+@timed_sdk_call
 def get_market_data_ex(
     field_list=[],
     stock_list=[],
@@ -58,6 +67,8 @@ def get_market_data_ex(
     count=-1,
     dividend_type="none",
     fill_data=True,
+    *,
+    response_meta=None,
 ):
     return get_client().request("xtdata.get_market_data_ex", {
         "field_list": field_list,
@@ -68,13 +79,14 @@ def get_market_data_ex(
         "count": count,
         "dividend_type": dividend_type,
         "fill_data": fill_data,
-    })
+    }, **timing_options(response_meta))
 
 
-def get_full_tick(code_list):
+@timed_sdk_call
+def get_full_tick(code_list, *, response_meta=None):
     return get_client().request("xtdata.get_full_tick", {
         "code_list": code_list,
-    })
+    }, **timing_options(response_meta))
 
 
 def get_local_data(
@@ -115,9 +127,31 @@ def subscribe_quote(stock_code, period="1d", start_time="", end_time="", count=0
     }, callback)
 
 
-def subscribe_whole_quote(code_list, callback=None):
+def subscribe_whole_quote(code_list, callback=None, *, response_meta=None):
     from .market_channel import subscribe
-    return subscribe(code_list, callback)
+    if response_meta is None:
+        return subscribe(code_list, callback)
+    if not isinstance(response_meta, dict):
+        raise TypeError("response_meta must be a dict")
+    if callback is not None and not callable(callback):
+        raise TypeError("callback must be callable")
+    from .diagnostics import SCHEMA, latency_report
+    response_meta.clear()
+
+    def on_quote(payload):
+        received_at_ms = time.time() * 1000.0
+        if payload.get("schema") == SCHEMA:
+            report = latency_report(payload, received_at_ms, sample_limit=1)
+            report["available"] = report["qmt_callback_at_ms"] is not None and report["qmt_push_at_ms"] is not None
+        else:
+            report = {"received_at_ms": received_at_ms, "available": False,
+                      "reason": "bridge_timing_unavailable"}
+        response_meta.clear()
+        response_meta.update(report)
+        if callback is not None:
+            callback(payload["quotes"])
+
+    return subscribe(code_list, on_quote, diagnostic=True)
 
 
 def subscribe_quote2(stock_code, period="1d", start_time="", end_time="", count=0, dividend_type=None, callback=None):

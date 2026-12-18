@@ -26,6 +26,31 @@ def compatible_pip_for_source_tests(monkeypatch, request):
                             {'ok': True, 'compatible': True, 'version': '25.0.1'})
 
 
+def test_domestic_mirrors_before_pypi():
+    assert install.pip_index_urls() == [
+        'https://pypi.tuna.tsinghua.edu.cn/simple',
+        'https://mirrors.aliyun.com/pypi/simple',
+        'https://cfquant.org/wheels/simple/',
+        'https://pypi.org/simple',
+    ]
+
+
+def test_wheelhouse_precedes_network_but_not_explicit_indexes(monkeypatch, tmp_path):
+    cache = tmp_path / 'wheelhouse'
+    cache.mkdir()
+    (cache / 'sample.whl').touch()
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, 'installed')
+    monkeypatch.setattr(install.subprocess, 'run', run)
+    install._run_pip_command(install.tomli_install_args(), tmp_path)
+    assert len(calls) == 1 and '--no-index' in calls[0] and str(cache) in calls[0]
+    monkeypatch.setenv('CFQUANT_PIP_INDEX_URLS', 'https://one.example/simple;https://two.example/simple')
+    install._run_pip_command(install.tomli_install_args(), tmp_path)
+    assert '--no-index' not in calls[1] and 'https://one.example/simple' in calls[1]
+
+
 def test_network_failure_switches_once_and_stops_on_success(monkeypatch, tmp_path):
     calls = []
     def run(command, **kwargs):

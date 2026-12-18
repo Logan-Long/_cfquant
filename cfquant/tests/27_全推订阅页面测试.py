@@ -25,9 +25,11 @@ def test_whole_quote_form_preserves_arbitrary_markets_and_symbol_case(page, fron
         input.value = 'SH,SZ,BJ,rb2610.SF,CUSTOM';
         return { mixed, empty };
     }""")
-    assert result["mixed"]["body"]["markets"] == ["SH", "SZ", "BJ", "rb2610.SF", "CUSTOM"]
-    assert result["empty"]["body"]["markets"] == []
+    assert result["mixed"]["body"]["code_list"] == ["SH", "SZ", "BJ", "rb2610.SF", "CUSTOM"]
+    assert result["empty"]["body"]["code_list"] == []
+    assert 'markets' not in result['mixed']['body']
     field = page.locator('#apiForm [name="markets"]')
+    assert 'bridge_id' not in result['mixed']['body']
     assert field.is_visible()
     assert page.locator('#apiDocDetail').evaluate("""node =>
         node.scrollWidth <= node.clientWidth + 1 &&
@@ -54,8 +56,10 @@ def test_internal_latency_subscription_stream_and_stop(page, frontend_url, tmp_p
         stopped.append(route.request.post_data_json), route.fulfill(json={'ok': True, 'data': {'result': True}})))
     page.locator('#apiForm [type="submit"]').click()
     expect(page.locator('#apiResponseBox')).to_contain_text('123')
-    assert sent[0]['markets'] == ['SH', 'SZ', 'BJ']
+    assert sent[0]['code_list'] == ['SH', 'SZ', 'BJ']
+    assert 'markets' not in sent[0]
     assert sent[0]['channel'] == 'normal'
+    assert 'bridge_id' not in sent[0]
     assert sockets == []
     assert page.evaluate('state.quoteLatencyMode') is True
     page.locator('#quoteConnectBtn').click()
@@ -184,6 +188,37 @@ def test_connect_restores_expired_subscription_and_shows_actual_source(page, fro
     page.wait_for_function('!state.quoteSubscribeId && !state.apiSocket')
     assert stopped[-1]['subscribe_id'] == '42'
     assert stopped[-1]['shared_only'] is True
+    assert errors == []
+
+
+def test_single_quote_switch_to_websocket(page, frontend_url):
+    sockets = []
+    page.route_web_socket(re.compile(r'/ws/quotes\?'), lambda ws: sockets.append(ws))
+    _, errors = open_app(page, frontend_url)
+    page.route('**/api/quotes/subscribe', lambda route: route.fulfill(json={
+        'ok': True, 'data': {'subscribe_id': '42', 'stock_code': '000001.SZ'}}))
+    page.evaluate("""() => {
+        document.querySelector('#setupOverlay').classList.add('hidden');
+        setView('api');
+        renderApiDocs('quote_subscribe_single', {ensureGroupOpen:true});
+    }""")
+    expect(page.locator('#apiEndpointList [data-endpoint-id="data_export"]')).to_have_count(0)
+    page.locator('#apiForm [type="submit"]').click()
+    page.locator('#quoteConnectBtn').click(timeout=5000)
+    expect(page.locator('#quoteLiveStatus')).to_contain_text('已连接 #42')
+    page.locator('#apiEndpointList [data-endpoint-id="ws_quotes"]').click(timeout=5000)
+    expect(page.locator('#apiForm [name="subscribe_id"]')).to_have_value('42')
+    page.locator('#apiForm [type="submit"]').click()
+    assert len(sockets) == 1 and 'subscribe_id=42' in sockets[0].url
+    sockets[0].send(json.dumps({'type': 'quote', 'event': {'subscribe_id': 42, 'seq': 1,
+        'data': {'000001.SZ': [{'close': 10}, {'close': 12.5, 'volume': 321}]}}}))
+    expect(page.locator('#quoteLiveBody')).to_contain_text('12.5')
+    expect(page.locator('#quoteLiveBody')).to_contain_text('000001.SZ')
+    page.locator('#quoteStopBtn').click()
+    expect(page.locator('#apiForm [name="subscribe_id"]')).to_have_value('')
+    expect(page.locator('#apiForm [type="submit"]')).to_be_disabled()
+    page.locator('#apiForm [name="subscribe_id"]').fill('43')
+    expect(page.locator('#apiForm [type="submit"]')).to_be_enabled()
     assert errors == []
 
 

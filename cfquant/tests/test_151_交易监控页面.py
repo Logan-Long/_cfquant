@@ -8,8 +8,10 @@ from cfquant.tests.test_122_交易监控统计与性能采样 import callback, N
 from cfquant.trading_monitor import TradingMonitor, day_text
 
 
-def prepare_runtime_history(page, frontend_url, tmp_path):
+def prepare_runtime_history(page, frontend_url, tmp_path, load=None):
     _, errors = open_app(page, frontend_url, setup_required=False)
+    if load:
+        page.route('**/api/monitor/channel-load', lambda route: route.fulfill(json={'ok':True, 'data':load}))
     result = TradingMonitor(tmp_path / 'absent.sqlite3').query()
     result['collector']['enabled'] = True
     result['nodes'] = [{'bridge_id':'qmt-one', 'name':'QMT history', 'mode':'ctypes',
@@ -28,6 +30,27 @@ def prepare_runtime_history(page, frontend_url, tmp_path):
     return queries, errors
 
 
+def test_notification_thresholds_and_history(page, frontend_url, tmp_path):
+    prepare_runtime_history(page, frontend_url, tmp_path)
+    saved = []
+    def settings(route):
+        if route.request.method == 'POST':
+            saved.append(route.request.post_data_json)
+        route.fulfill(json=dict(ok=True, data=dict(event_types=[], history=[dict(
+            at=NOW, event='startup_timeout', channel='测试群', ok=True, duration_seconds=65)])))
+    page.route('**/api/monitor/notifications', settings)
+    page.locator('#monitorNotificationSettings').click()
+    page.locator('[data-notification-event=startup_timeout]').check()
+    page.locator('#monitorStartupSeconds').fill('45')
+    page.locator('#monitorFailureCount').fill('4')
+    page.locator('#monitorNotificationDialog summary').click()
+    expect(page.locator('#monitorHistory')).to_contain_text('65 秒')
+    page.locator('#monitorNotificationSave').click()
+    expect(page.locator('#monitorNotificationDialog')).not_to_be_visible()
+    assert saved[0]['startup_seconds'] == 45 and saved[0]['failure_count'] == 4
+    assert saved[0]['event_types'] == ['startup_timeout']
+
+
 def runtime_history(count):
     return {'start':'all', 'end':'2026-11-09', 'retention_days':30, 'samples':[
         {'sampled_at':NOW + i * 60, 'normal':{
@@ -36,6 +59,46 @@ def runtime_history(count):
             'rates':{'callback_total_per_second':2.0, 'quote_distribution_batches_per_second':0.5,
                      'request_completed_per_second':0.25}}, 'trade':{}}
         for i in range(count)]}
+
+
+def test_channel_load_and_scrollable_history(page, frontend_url, tmp_path):
+    from cfquant.channel_load import load_report
+    traffic = dict(window_seconds=5, counts=dict(market=2350, account=38, trade=6),
+                   active_clients=16, omitted=0, top=[dict(client='sdk<01>', pid=4321, count=826,
+                                                           action='xtdata.get_full_tick', action_count=806)])
+    load = load_report(dict(pid=123, sampled_at=NOW, running=True,
+        center=dict(connected=True, channel_load=traffic, tcp=dict(clients=32),
+                    requests=dict(queued_by_group={'market':126}, oldest_age_ms=90)),
+        channel_activity=[dict(channel='test.trade.request', pid=763, status='ready',
+                               last_heartbeat=NOW, reconnects=3)]), 123, now=NOW)
+    _, errors = prepare_runtime_history(page, frontend_url, tmp_path, load)
+    expect(page.locator('#monitorLoadStats')).to_contain_text('470')
+    expect(page.locator('#monitorLoadStats')).to_contain_text('排队 126')
+    page.locator('#monitorLoadDetails summary').click()
+    expect(page.locator('#monitorLoadClients')).to_contain_text('sdk<01>')
+    expect(page.locator('#monitorLoadClients')).to_contain_text('xtdata.get_full_tick')
+    expect(page.locator('#monitorLoadChannels td').last).to_have_text('3')
+    page.route('**/api/monitor/runtime?*', lambda route: route.fulfill(json={'ok':True, 'data':runtime_history(200)}))
+    for width, height in [(1280, 720), (390, 720)]:
+        page.set_viewport_size({'width':width, 'height':height})
+        page.locator('#monitorSelectedHistory').click()
+        scroll = page.locator('#monitorRuntimeScroll')
+        expect(scroll).to_be_visible()
+        assert scroll.evaluate('el => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === "auto"')
+        chart = page.locator('#monitorRuntimeCharts svg').first
+        chart.hover()
+        start = scroll.evaluate('el => el.scrollTop')
+        page.mouse.wheel(0, 380)
+        page.wait_for_function("y => document.getElementById('monitorRuntimeScroll').scrollTop > y", arg=start, timeout=3000)
+        scroll.evaluate('el => el.scrollTop = el.scrollHeight')
+        expect(page.locator('#monitorRuntimeDetailClose')).to_be_in_viewport()
+        expect(page.locator('#monitorRuntimePagination')).to_be_in_viewport()
+        page.locator('#monitorRuntimeDetailClose').click()
+        expect(scroll).not_to_be_visible()
+        page.locator('#monitorSelectedHistory').click()
+        page.keyboard.press('Escape')
+        expect(scroll).not_to_be_visible()
+    assert not errors
 
 
 def test_runtime_minute_presets_custom_polling_and_pause(page, frontend_url, tmp_path):
@@ -72,8 +135,9 @@ def test_runtime_minute_presets_custom_polling_and_pause(page, frontend_url, tmp
     assert requests[-1]['minutes'] == '17'
     page.locator('#monitorRuntimePrev').click()
     expect(page.locator('#monitorRuntimePageText')).to_contain_text('第 2 / 3 页')
-    dialog = page.locator('#monitorRuntimeDetail')
+    dialog = page.locator('#monitorRuntimeScroll')
     before = dialog.evaluate('node => { node.scrollTop = 250; return node.scrollTop; }')
+    assert before > 0
     covered = len(covered_queries)
     revision[0] = 27
     page.clock.fast_forward(5100)

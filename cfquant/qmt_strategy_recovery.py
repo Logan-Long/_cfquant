@@ -546,6 +546,24 @@ class QmtStrategyRecoveryScheduler:
         _write_json(self.report_path, {"checked_at": time.time(), "targets": saved})
         return result
 
+    def login_recovery_blocked(self, directory, pid):
+        from cfquant.qmt_credentials import directory_key
+        target = directory_key(directory)
+        with self.manager.lock:
+            keys = [(key, job.get("generation")) for key, job in self.manager.jobs.items()
+                    if job.get("enabled") and job.get("root") and directory_key(job["root"]) == target]
+        with self.lock:
+            for key, generation in keys:
+                status = self.states.get(key) or {}
+                if status.get("generation") not in (None, generation) or (pid and status.get("pid") not in (None, pid)):
+                    continue
+                incident = status.get("incident") or {}
+                if incident and not incident.get("handled"):
+                    return True
+                if status.get("state") in ("start_requested", "terminal_restart_pending", "terminal_restart_requested"):
+                    return True
+        return False
+
     def decorate(self, account_key, status):
         status = copy.deepcopy(status)
         with self.manager.lock:

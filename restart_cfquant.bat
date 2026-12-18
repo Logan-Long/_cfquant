@@ -8,7 +8,7 @@ rem Obtain administrator privileges before stopping the existing service.
 set "CFQUANT_ADMIN_LAUNCH_MODE=background"
 if /i "%~1"=="--foreground" set "CFQUANT_ADMIN_LAUNCH_MODE=foreground"
 if /i "%~1"=="--debug" set "CFQUANT_ADMIN_LAUNCH_MODE=debug"
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0cfquant_admin.ps1" -ScriptPath "%~f0" -LaunchMode "%CFQUANT_ADMIN_LAUNCH_MODE%"
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0cfquant\launcher\cfquant_admin.ps1" -ScriptPath "%~f0" -LaunchMode "%CFQUANT_ADMIN_LAUNCH_MODE%"
 if not errorlevel 0 (
     call :pause_on_error
     endlocal

@@ -753,7 +753,7 @@ def _resolve_batch_order_ids(bridge, account, pending, before_ids):
         time.sleep(min(0.05, remaining))
 # END GENERATED CFTRADER BATCH
 
-CORE_VERSION = "0.2.97"
+CORE_VERSION = "0.2.99"
 
 # BEGIN GENERATED DIAGNOSTIC CONTEXT
 """Version context for cfquant diagnostics without changing application logging."""
@@ -1512,8 +1512,8 @@ def pack_response(request_id, ok=True, result=None, error=None, meta=None, encod
     body, encoding_timing = encode_response_result(result) if encoded_result is None else encoded_result
     meta = dict(meta or {})
     timing = meta.get("timing")
-    if isinstance(timing, dict) and isinstance(timing.get("qmt"), dict):
-        timing = dict(timing, qmt=dict(timing["qmt"], **encoding_timing))
+    if isinstance(timing, dict) and "center" not in timing and isinstance(timing.get("qmt"), dict):
+        timing = dict(timing, qmt=dict(timing["qmt"], encoded_at=time.time(), **encoding_timing))
         meta["timing"] = timing
     header = dumps_message({
         "type": "response",
@@ -2341,6 +2341,7 @@ def pack_quote_latency_event(event, data, client_id=None, subscription_id=None):
     metadata = {key: value for key, value in data.items() if key != "quotes"}
     metadata["qmt_encode_ms"] = round((time.perf_counter() - started) * 1000.0, 3)
     metadata["qmt_encoding"] = "direct_json"
+    metadata.setdefault("qmt_push_at_ms", time.time() * 1000.0)
     header = dumps_message({"type": "event", "event": event, "client_id": client_id,
                            "subscription_id": subscription_id, "meta": {"quote_json_plain": True}})
     details = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -2765,6 +2766,9 @@ class TxTradeBridge(object):
         if not msg or msg.get("type") != "request":
             return
         msg["_received_monotonic"] = time.perf_counter()
+        msg["_received_at"] = getattr(raw, "received_at", received_at)
+        msg["_dequeued_at"] = received_at
+        msg["_pipe_received"] = getattr(raw, "received_monotonic", None)
         request_id = msg.get("id")
         action = msg.get("action")
         client_id = msg.get("client_id") or msg.get("reply_channel")
@@ -2791,9 +2795,12 @@ class TxTradeBridge(object):
         received = msg.get("_received_monotonic")
         timing = {
             "available": True,
+            "received_at": msg.get("_received_at"), "dequeued_at": msg.get("_dequeued_at"),
             "queue_ms": round(max(0.0, started - received) * 1000, 3) if received is not None else None,
             "dispatch_at": time.time(), "native_ms": 0.0, "native_calls": [],
         }
+        if msg.get("_pipe_received") is not None:
+            timing["receive_queue_ms"] = round((received - msg["_pipe_received"]) * 1000, 3)
         msg["_response_meta"] = {"timing": {"qmt": timing}}
         # Log before calling native code too: a blocked call never reaches finally.
         self._log("account_query_start action=%s id=%s queue_ms=%s" % (action, msg.get("id"), timing["queue_ms"]))
@@ -4753,10 +4760,14 @@ class TxTradeBridge(object):
         received = msg.get("_received_monotonic")
         timing = {
             "available": True,
+            "received_at": msg.get("_received_at"), "dequeued_at": msg.get("_dequeued_at"),
+            "dispatch_at": time.time(),
             "queue_ms": round(max(0.0, started - received) * 1000, 3) if received is not None else None,
             "native_ms": 0.0, "convert_ms": 0.0,
             "native_calls": [], "fallback_used": False,
         }
+        if msg.get("_pipe_received") is not None:
+            timing["receive_queue_ms"] = round((received - msg["_pipe_received"]) * 1000, 3)
         msg["_response_meta"] = {"timing": {"qmt": timing}}
         try:
             if action == "xtdata.get_full_tick":
@@ -4767,6 +4778,7 @@ class TxTradeBridge(object):
             return self._get_market_data(params, timing=timing)
         finally:
             timing["execute_ms"] = round((time.perf_counter() - started) * 1000, 3)
+            timing["finished_at"] = time.time()
             self._log(
                 "market_timing action=%s id=%s queue_ms=%s native_ms=%.3f convert_ms=%.3f execute_ms=%.3f fallback=%s"
                 % (action, msg.get("id"), timing["queue_ms"], timing["native_ms"],
@@ -4777,6 +4789,7 @@ class TxTradeBridge(object):
         if timing is None:
             return func(*args)
         started = time.perf_counter()
+        started_at = time.time()
         succeeded = False
         try:
             result = func(*args)
@@ -4785,7 +4798,8 @@ class TxTradeBridge(object):
         finally:
             elapsed = (time.perf_counter() - started) * 1000
             timing["native_ms"] = round(timing["native_ms"] + elapsed, 3)
-            timing["native_calls"].append({"method": name, "elapsed_ms": round(elapsed, 3), "ok": succeeded})
+            timing["native_calls"].append({"method": name, "elapsed_ms": round(elapsed, 3), "ok": succeeded,
+                                           "started_at": started_at, "finished_at": time.time()})
 
     def _legacy_market_result(self, result, params, timing, native=False):
         started = time.perf_counter()
@@ -7172,10 +7186,14 @@ class NormalQmtBridge(TxTradeBridge):
                 time.sleep(0.05)
 
     def _handle_raw_from_thread(self, raw):
+        dequeued_at = time.time()
         msg = loads_message(raw)
         if not msg or msg.get("type") != "request":
             return
         msg["_received_monotonic"] = time.perf_counter()
+        msg["_received_at"] = getattr(raw, "received_at", dequeued_at)
+        msg["_dequeued_at"] = dequeued_at
+        msg["_pipe_received"] = getattr(raw, "received_monotonic", None)
         action = msg.get("action")
         if action == "cfquant.ping":
             self._send_response(msg, {"pong": True, "ts": time.time(), "request_channel": self.request_channel})
@@ -7503,6 +7521,21 @@ class NormalQmtBridge(TxTradeBridge):
 
 
     def _drain_coalesced_request(self, source, msg, received_at, coalesce_key):
+        def share_timing(waiter):
+            if not msg.get("_response_meta") or not str(msg.get("action", "")).startswith("xttrader.query_stock_"):
+                return
+            # Only execution is shared. Each waiter arrived independently.
+            timing = dict(msg["_response_meta"]["timing"]["qmt"])
+            timing.update(coalesced_request_id=msg.get("id"), received_at=waiter.get("_received_at"),
+                          dequeued_at=waiter.get("_dequeued_at"))
+            timing.pop("receive_queue_ms", None)
+            received = waiter.get("_received_monotonic")
+            if received is not None:
+                timing["queue_ms"] = round(max(0.0, dispatch_started - received) * 1000, 3)
+                if waiter.get("_pipe_received") is not None:
+                    timing["receive_queue_ms"] = round((received - waiter["_pipe_received"]) * 1000, 3)
+            waiter["_response_meta"] = {"timing": {"qmt": timing}}
+
         response_waiters = None
         counted = False
         try:
@@ -7533,15 +7566,7 @@ class NormalQmtBridge(TxTradeBridge):
             encoded_result = encode_response_result(result)
             while response_waiters:
                 waiter_msg, _ = response_waiters[0]
-                if msg.get("_response_meta") and str(msg.get("action", "")).startswith("xttrader.query_stock_"):
-                    # Coalesced readers share execution, but each keeps its own ID
-                    # and queue delay (including readers arriving during execution).
-                    timing = dict(msg["_response_meta"]["timing"]["qmt"])
-                    received = waiter_msg.get("_received_monotonic")
-                    if received is not None:
-                        timing["queue_ms"] = round(max(0.0, dispatch_started - received) * 1000, 3)
-                    timing["coalesced_request_id"] = msg.get("id")
-                    waiter_msg["_response_meta"] = {"timing": {"qmt": timing}}
+                share_timing(waiter_msg)
                 self._send_response(waiter_msg, result, encoded_result=encoded_result)
                 response_waiters.pop(0)
             self._log(
@@ -7559,17 +7584,12 @@ class NormalQmtBridge(TxTradeBridge):
                 % (source, msg.get("action"), msg.get("id"), len(waiters), e)
             )
             for waiter_msg, _ in waiters:
-                if msg.get("_response_meta") and str(msg.get("action", "")).startswith("xttrader.query_stock_"):
-                    timing = dict(msg["_response_meta"]["timing"]["qmt"])
-                    received = waiter_msg.get("_received_monotonic")
-                    if received is not None:
-                        timing["queue_ms"] = round(max(0.0, dispatch_started - received) * 1000, 3)
-                    timing["coalesced_request_id"] = msg.get("id")
-                    waiter_msg["_response_meta"] = {"timing": {"qmt": timing}}
+                share_timing(waiter_msg)
                 self._send_error(waiter_msg, e)
 
 
     def _on_whole_quote(self, data):
+        callback_at_ms = time.time() * 1000.0
         self._release_worker("whole_quote")
         # Keep QMT's local wake-up callback alive, but freeze/encode only on demand.
         if self.tx is None or not getattr(self.tx, 'quote_demand_active', lambda: False)():
@@ -7579,11 +7599,12 @@ class NormalQmtBridge(TxTradeBridge):
             payload = dict(schema='cfquant.quote_latency.v1', quotes=data,
                            bridge_id=self.bridge_id, sequence=self._channel_quote_sequence,
                            generation=str(self.started_at),
-                           qmt_callback_at_ms=time.time() * 1000, qmt_push_at_ms=time.time() * 1000)
+                           qmt_callback_at_ms=callback_at_ms)
             try:
                 event = pack_quote_latency_event('all_gp_hq', payload, 'all_gp_hq')
             except (TypeError, ValueError):
                 payload['quotes'] = quote_plain(data)
+                payload['qmt_push_at_ms'] = time.time() * 1000.0
                 event = pack_event('all_gp_hq', payload, 'all_gp_hq')
             target = 'all_gp_hq' if hasattr(self.tx, 'pipe_name') else 'cfquant.center.quotes'
             result = self.tx.push('event', event, target)
@@ -7640,6 +7661,7 @@ class NormalQmtBridge(TxTradeBridge):
             received = msg.get("_received_monotonic")
             msg["_response_meta"] = {"timing": {"qmt": {
                 "available": True, "executed": False, "native_ms": 0.0, "execute_ms": 0.0,
+                "received_at": msg.get("_received_at"), "dequeued_at": msg.get("_dequeued_at"),
                 "queue_ms": round((time.perf_counter() - received) * 1000, 3) if received is not None else None,
             }}}
         self._log(
@@ -8878,14 +8900,23 @@ class PipeTxClient(object):
             if self._stop_event.wait(max(0.0, self.reconnect_interval)):
                 break
 
+    class _TimedRequest(str):
+        """Keep the original wire data and the local read time together in Q."""
+
     def _read_loop(self, conn, generation):
         while self.running and not self._stop_event.is_set() and self._get_rx_state() == (conn, generation):
             raw = conn.read_frame()
             if raw is None:
                 break
+            received_at = time.time()
+            received_monotonic = time.perf_counter()
             envelope = loads_pipe_message(raw)
             if envelope:
                 payload = envelope.get("payload")
+                if envelope.get("collect_timing") and isinstance(payload, str):
+                    payload = self._TimedRequest(payload)
+                    payload.received_at = received_at
+                    payload.received_monotonic = received_monotonic
                 if isinstance(payload, str) and payload.startswith('cfquant.uplink:'):
                     self._set_quote_demand(json.loads(payload[len('cfquant.uplink:'):]))
                     continue

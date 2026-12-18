@@ -2,6 +2,7 @@
 import base64
 import json
 import math
+import os
 import time
 import uuid
 from .diagnostic_context import CFQUANT_VERSION, versioned_message
@@ -94,7 +95,8 @@ def loads_message(raw):
     return data
 
 
-def pack_request(action, params=None, reply_channel=None, client_id=None, request_id=None, timeout=None):
+def pack_request(action, params=None, reply_channel=None, client_id=None, request_id=None, timeout=None,
+                 collect_timing=False):
     payload = {
         "type": "request",
         "id": request_id or new_id("req"),
@@ -102,9 +104,12 @@ def pack_request(action, params=None, reply_channel=None, client_id=None, reques
         "params": {} if params is None else params,
         "reply_channel": reply_channel,
         "client_id": client_id,
+        "client_pid": os.getpid(),
     }
     if timeout is not None:
         payload["timeout"] = float(timeout)
+    if collect_timing:
+        payload["collect_timing"] = True
     return dumps_message(payload)
 
 
@@ -127,8 +132,8 @@ def pack_response(request_id, ok=True, result=None, error=None, meta=None, encod
     body, encoding_timing = encode_response_result(result) if encoded_result is None else encoded_result
     meta = dict(meta or {})
     timing = meta.get("timing")
-    if isinstance(timing, dict) and isinstance(timing.get("qmt"), dict):
-        timing = dict(timing, qmt=dict(timing["qmt"], **encoding_timing))
+    if isinstance(timing, dict) and "center" not in timing and isinstance(timing.get("qmt"), dict):
+        timing = dict(timing, qmt=dict(timing["qmt"], encoded_at=time.time(), **encoding_timing))
         meta["timing"] = timing
     header = dumps_message({
         "type": "response",
@@ -138,6 +143,16 @@ def pack_response(request_id, ok=True, result=None, error=None, meta=None, encod
         "meta": meta,
     })
     return header[:-1] + ',"result":' + body + '}'
+
+
+def attach_center_timing(raw, response, center):
+    """Extend a validated response without re-encoding the QMT result."""
+    if (isinstance(raw, str) and raw.startswith(MESSAGE_PREFIX + "{") and raw.endswith("}")
+            and "center_timing" not in response):
+        # As in pack_response, keep the already encoded JSON fragment intact.
+        fields = json.dumps({"center_timing": center}, separators=(",", ":"), allow_nan=False)
+        return raw[:-1] + "," + fields[1:]
+    return dumps_message(dict(response, center_timing=center))
 
 
 def pack_event(event, data=None, client_id=None, subscription_id=None, meta=None):
@@ -206,6 +221,7 @@ def pack_quote_latency_event(event, data, client_id=None, subscription_id=None):
     metadata = {key: value for key, value in data.items() if key != "quotes"}
     metadata["qmt_encode_ms"] = round((time.perf_counter() - started) * 1000.0, 3)
     metadata["qmt_encoding"] = "direct_json"
+    metadata.setdefault("qmt_push_at_ms", time.time() * 1000.0)
     header = dumps_message({"type": "event", "event": event, "client_id": client_id,
                            "subscription_id": subscription_id, "meta": {"quote_json_plain": True}})
     details = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)

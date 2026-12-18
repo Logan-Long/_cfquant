@@ -213,7 +213,12 @@ class KeyedExecutor(object):
 
     def status(self):
         with self._condition:
-            return {"queued_requests": len(self._pending), "active_keys": len(self._active),
+            groups = {}
+            for _, run, _, _ in self._pending:
+                group = getattr(run, "load_group", "other")
+                groups[group] = groups.get(group, 0) + 1
+            return {"queued_requests": len(self._pending), "queued_by_group": groups,
+                    "active_keys": len(self._active),
                     "running_requests": len(self._running), "workers": self.workers,
                     "max_pending": self.max_pending, "completed_requests": self._completed,
                     "rejected_requests": self._rejected,

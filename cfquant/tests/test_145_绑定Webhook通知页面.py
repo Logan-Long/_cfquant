@@ -52,32 +52,25 @@ def test_new_binding_webhook_save_edit_preserves_credentials_and_clears(page, fr
     expect(page.locator('#bindingWebhookProvider')).to_have_value('feishu')
     expect(page.locator('#bindingWebhookUrlHint')).to_contain_text('已配置')
     expect(page.locator('#bindingWebhookSecret')).to_have_value('')
-    updates = []
-
-    def partial(route):
-        body = route.request.post_data_json
-        updates.append(body)
-        row = rows[body['account_key']]
-        if body['notification_webhook'].get('clear'):
-            row['notification_webhook'] = {'enabled': False, 'provider': 'wecom',
-                'url_configured': False, 'secret_configured': False}
-        route.fulfill(json={'ok': True, 'data': {'account': row}})
-
-    page.route('**/api/account-config/webhook', partial)
-    page.locator('#bindingWebhookSaveBtn').click()
-    expect(page.locator('#bindingWebhookSaveStatus')).to_contain_text('已保存')
-    assert 'url' not in updates[0]['notification_webhook']
-    assert 'secret' not in updates[0]['notification_webhook']
-    assert len(saved) == 1
+    expect(page.locator('#bindingWebhookSaveBtn')).to_have_count(0)
+    page.locator('#bindingForm [type=submit]').click()
+    expect(page.locator('#bindingDialogOverlay')).not_to_be_visible()
+    assert 'url' not in saved[1]['notification_webhook']
+    assert 'secret' not in saved[1]['notification_webhook']
+    page.evaluate("""() => {
+        document.querySelector('#bindingQmtGuideOverlay').classList.add('hidden');
+        openBindingDialog({accountKey: 'test:STOCK:TEST_ONLY'});
+    }""")
+    binding_page(page, 'webhook')
     page.locator('#bindingWebhookProvider').select_option('dingtalk')
-    page.locator('#bindingWebhookSaveBtn').click()
-    expect(page.locator('#bindingSaveStatus')).to_contain_text('重新填写')
-    assert len(updates) == 1
+    page.locator('#bindingForm [type=submit]').click()
+    expect(page.locator('#bindingSaveStatus')).to_contain_text('Webhook 推送地址')
+    assert len(saved) == 2
     page.locator('#bindingWebhookClearBtn').click()
-    page.locator('#bindingWebhookSaveBtn').click()
-    expect(page.locator('#bindingWebhookSaveStatus')).to_contain_text('已保存')
-    assert updates[-1]['notification_webhook'] == {'clear': True}
-    page.locator('#closeBindingDialogBtn').click()
+    page.locator('#bindingForm [type=submit]').click()
+    expect(page.locator('#bindingDialogOverlay')).not_to_be_visible()
+    assert saved[-1]['notification_webhook'] == {'clear': True}
+    page.evaluate("document.querySelector('#bindingQmtGuideOverlay').classList.add('hidden')")
     page.mouse.move(page.viewport_size['width'] - 1, page.viewport_size['height'] - 1)
     page.keyboard.press('Escape')
     page.locator('#openBindingDialogBtn').click()

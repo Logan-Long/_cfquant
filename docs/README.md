@@ -22,7 +22,7 @@
 - [券商兼容性](qmt_broker_compatibility.md)、[国信登录](qmt_guosen_login.md)、[组件登录验证](QMT组件登录验证.md)。
 - [QMT 策略自动恢复](QMT策略自动恢复.md)、[交易日自动重启与登录](QMT交易日自动重启与登录.md)。
 - [运维与更新](运维与更新.md)、[第三方项目管理 SDK](第三方项目管理SDK.md)。
-- [官网远程管理](官网远程管理使用说明.md)、[Pro 登录设备管理](CFQuantPro登录设备管理.md)。
+- [官网远程管理](官网远程管理使用说明.md)。
 
 ## SDK、API 与兼容范围
 

@@ -9,7 +9,7 @@ rem Complete elevation before installing dependencies or touching services.
 set "CFQUANT_ADMIN_LAUNCH_MODE=background"
 if /i "%~1"=="--foreground" set "CFQUANT_ADMIN_LAUNCH_MODE=foreground"
 if /i "%~1"=="--debug" set "CFQUANT_ADMIN_LAUNCH_MODE=debug"
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0cfquant_admin.ps1" -ScriptPath "%~f0" -LaunchMode "%CFQUANT_ADMIN_LAUNCH_MODE%"
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0cfquant\launcher\cfquant_admin.ps1" -ScriptPath "%~f0" -LaunchMode "%CFQUANT_ADMIN_LAUNCH_MODE%"
 if not errorlevel 0 (
     call :pause_on_error
     endlocal
@@ -91,7 +91,7 @@ call :ensure_cfquant_package
 if errorlevel 1 (
     echo [ERROR] cfquant package version check or installation failed.
     echo [HELP] Manual startup from the project directory:
-    echo   "%PYTHON_EXE%" -m pip install -r requirements.txt --index-url https://pypi.org/simple
+    echo   "%PYTHON_EXE%" -m pip install -r requirements.txt --index-url https://pypi.tuna.tsinghua.edu.cn/simple
     echo   "%PYTHON_EXE%" main.py
     call :show_logs
     call :pause_on_error
@@ -114,7 +114,6 @@ echo [3/4] Starting cfquant web dashboard on port %WEB_PORT%...
 echo Logs:
 echo   "%WEB_STDOUT%"
 echo   "%WEB_STDERR%"
-echo Center A owns TCP distribution, QMT pipes and application workers; the web display is optional.
 call :log "starting web dashboard port=%WEB_PORT%"
 
 call :is_port_open %WEB_PORT%
@@ -222,7 +221,7 @@ endlocal
 exit /b 1
 
 :verify_service_admin
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0cfquant_admin.ps1" -Mode VerifyService -Port %WEB_PORT%
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0cfquant\launcher\cfquant_admin.ps1" -Mode VerifyService -Port %WEB_PORT%
 if not errorlevel 0 exit /b 1
 if errorlevel 1 exit /b 1
 exit /b 0

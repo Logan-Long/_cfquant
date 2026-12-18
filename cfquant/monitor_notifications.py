@@ -6,6 +6,7 @@ never perform SMTP or HTTP work on a QMT callback/status thread.
 """
 
 import copy
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import hashlib
@@ -23,6 +24,7 @@ from .webhook import send_webhook
 
 SHANGHAI = timezone(timedelta(hours=8))
 EVENT_TYPES = (
+    'startup_timeout', 'account_failure', 'account_recovery',
     "order",
     "trade",
     "order_error",
@@ -34,6 +36,7 @@ EVENT_TYPES = (
     "heartbeat",
 )
 EVENT_LABELS = {
+    'startup_timeout': 'QMT 启动超时', 'account_failure': '账户查询连续失败', 'account_recovery': '账户查询恢复',
     "order": "\u59d4\u6258",
     "trade": "\u6210\u4ea4",
     "order_error": "\u59d4\u6258\u5f02\u5e38",
@@ -44,7 +47,7 @@ EVENT_LABELS = {
     "system_error": "\u7cfb\u7edf\u5f02\u5e38",
     "heartbeat": "\u7cfb\u7edf\u5fc3\u8df3",
 }
-WEBHOOK_TYPES = ("generic", "dingtalk", "wecom", "feishu")
+WEBHOOK_TYPES = ('generic', 'dingtalk', 'wecom', 'feishu', 'watchdog')
 WEEKDAYS = set(range(7))
 DEFAULT_HEARTBEAT_SECONDS = 300
 MAX_HEARTBEAT_SECONDS = 86400
@@ -169,8 +172,10 @@ def _normalize_webhooks(value, previous=None):
         old = previous_by_id.get(item_id) or {}
         kind = str(raw.get("type") or old.get("type") or "generic").strip().lower()
         if kind not in WEBHOOK_TYPES:
-            raise ValueError("webhook.type must be generic, dingtalk, wecom or feishu")
+            raise ValueError('unsupported webhook type')
         url = str(raw.get("url") or "").strip()
+        if old and old.get('type') != kind and not url:
+            raise ValueError('更换推送类型时请重新填写 URL')
         if not url:
             url = str(old.get("url") or "").strip()
         if url and not (url.startswith("http://") or url.startswith("https://")):
@@ -189,6 +194,12 @@ def _normalize_webhooks(value, previous=None):
 def normalize_config(value, previous=None):
     value = value if isinstance(value, dict) else {}
     previous = previous if isinstance(previous, dict) else _default_config()
+    limits = {}
+    for key, default, maximum in [('startup_seconds', 60, 86400), ('failure_count', 3, 100)]:
+        number = value.get(key, previous.get(key, default))
+        if type(number) is not int or not 1 <= number <= maximum:
+            raise ValueError('%s must be between 1 and %d' % (key, maximum))
+        limits[key] = number
     events = value.get("event_types", previous.get("event_types"))
     if not isinstance(events, list):
         raise ValueError("event_types must be a list")
@@ -220,6 +231,7 @@ def normalize_config(value, previous=None):
     return {
         "enabled": _bool(value.get("enabled"), _bool(previous.get("enabled"))),
         "event_types": events,
+        **limits,
         "dedup_seconds": dedup,
         "email": _normalize_email(value.get("email") if "email" in value else previous.get("email"), previous.get("email")),
         "webhooks": _normalize_webhooks(value.get("webhooks") if "webhooks" in value else None, previous.get("webhooks")),
@@ -236,7 +248,8 @@ class MonitorNotificationService:
         self.path = Path(path).resolve()
         self.heartbeat_provider = heartbeat_provider
         self._lock = threading.RLock()
-        self._config = _default_config()
+        self._config = normalize_config({})
+        self._history = deque(maxlen=100)
         self._queue = queue.Queue(maxsize=queue_size)
         self._stop = threading.Event()
         self._closed = False
@@ -292,6 +305,7 @@ class MonitorNotificationService:
     def settings(self):
         with self._lock:
             result = copy.deepcopy(self._config)
+            result['history'] = list(reversed(self._history))
             result["email"]["password_set"] = bool(result["email"].pop("password", ""))
             result["email"]["password"] = "******" if result["email"]["password_set"] else ""
             for webhook in result["webhooks"]:
@@ -322,7 +336,7 @@ class MonitorNotificationService:
             return ""
         if len(url) <= 20:
             return url[:6] + "..."
-        return url[:12] + "..." + url[-8:]
+        return '******'
 
     def start(self):
         with self._lock:
@@ -396,9 +410,12 @@ class MonitorNotificationService:
         dedup_seconds = int(config.get("dedup_seconds") or 0)
         now = time.time()
         with self._lock:
-            if not force and dedup_seconds and now - self._dedup.get(fingerprint, 0) < dedup_seconds:
+            if event_type != 'heartbeat' and not force and dedup_seconds and now - self._dedup.get(fingerprint, 0) < dedup_seconds:
                 return False
-            self._dedup[fingerprint] = now
+            if event_type != 'heartbeat' and dedup_seconds:
+                if len(self._dedup) >= 4096:
+                    self._dedup.pop(next(iter(self._dedup)))
+                self._dedup[fingerprint] = now
             try:
                 self._queue.put_nowait(event)
             except queue.Full:
@@ -446,15 +463,32 @@ class MonitorNotificationService:
                            {"action": action, "bridge_id": bridge, "account_id": account,
                             "failed": failed, "error": str(error or ""), "result": result if isinstance(result, dict) else {}})
 
-    def record_status(self, bridge_id, channel, previous, current, mode=""):
+    def record_status(self, bridge_id, channel, previous, current, mode="", duration=0, startup=False):
         previous = bool(previous)
         current = bool(current)
-        if previous == current:
+        if startup:
+            if duration < self._config['startup_seconds']:
+                return False
+            event_type = 'startup_timeout'
+        elif previous == current:
             return False
-        event_type = "qmt_reconnect" if current else "qmt_unresponsive"
+        else:
+            event_type = 'qmt_reconnect' if current else 'qmt_unresponsive'
         title = EVENT_LABELS[event_type]
         message = "%s bridge=%s mode=%s channel=%s" % (title, bridge_id or "--", mode or "--", channel or "--")
-        return self.notify(event_type, title, message, {"bridge_id": bridge_id, "mode": mode, "channel": channel, "online": current})
+        return self.notify(event_type, title, message + '，持续 %d 秒' % duration,
+                           dict(bridge_id=bridge_id, mode=mode, channel=channel, online=current, duration_seconds=int(duration)))
+
+    def record_query(self, key, failures, duration, recovered):
+        if failures < self._config['failure_count']:
+            return False
+        bridge, channel, account_key, account, account_type, section = key
+        kind = 'account_recovery' if recovered else 'account_failure'
+        message = '%s %s/%s %s，连续失败 %d 次，持续 %d 秒' % (
+            account_key, bridge, channel, section, failures, duration)
+        return self.notify(kind, EVENT_LABELS[kind], message, dict(
+            bridge_id=bridge, channel=channel, account_key=account_key, section=section,
+            failures=failures, duration_seconds=int(duration)))
 
     def record_qmt_restart(self, account_key="", phase="started", result=None):
         title = EVENT_LABELS["qmt_restart"]
@@ -481,10 +515,28 @@ class MonitorNotificationService:
         errors = []
         for kind, target in targets:
             try:
-                self._deliver(kind, target, event)
+                self._send_recorded(kind, target, event, test=True)
             except Exception as error:
-                errors.append(str(error))
+                errors.append('%s: %s' % (kind, type(error).__name__))
         return {"sent": len(targets) - len(errors), "failed": len(errors), "errors": errors}
+
+    def _send_recorded(self, kind, target, event, test=False):
+        row = dict(event='test' if test else event['event_type'], channel=target.get('name') or kind,
+                   duration_seconds=event['payload'].get('duration_seconds'), ok=False)
+        try:
+            self._deliver(kind, target, event)
+            row['ok'] = True
+        except Exception as error:
+            row['error'] = type(error).__name__
+            raise
+        finally:
+            with self._lock:
+                row['at'] = time.time()
+                self._history.append(row)
+                if row['ok']:
+                    self.last_sent_at = row['at']
+                else:
+                    self.last_error = '%s: %s' % (kind, row['error'])
 
     def _maybe_heartbeat(self):
         with self._lock:
@@ -508,14 +560,14 @@ class MonitorNotificationService:
                 targets = []
                 if config.get("email", {}).get("enabled"):
                     targets.append(("email", config["email"]))
-                targets.extend(("webhook", row) for row in config.get("webhooks", []) if row.get("enabled"))
+                targets.extend(('webhook', row) for row in config.get('webhooks', []) if row.get('enabled')
+                               and (row['type'] != 'watchdog' or event['event_type'] == 'heartbeat'))
                 for kind, target in targets:
                     try:
-                        self._deliver(kind, target, event)
-                    except Exception as error:
-                        self.last_error = "%s: %s" % (kind, error)
+                        self._send_recorded(kind, target, event)
+                    except Exception:
+                        continue
                 self.last_event = event.get("event_type", "")
-                self.last_sent_at = time.time()
             finally:
                 self._queue.task_done()
             self._maybe_heartbeat()
@@ -562,5 +614,9 @@ class MonitorNotificationService:
                 server.send_message(msg)
 
     def _send_webhook(self, config, event):
+        if config.get('type') == 'watchdog':
+            kind = 'heartbeat' if event['event_type'] == 'heartbeat' else 'test'
+            return send_webhook(dict(type='generic', url=config['url']), kind,
+                                payload=dict(event_type=kind, occurred_at=event['occurred_at']))
         payload = {key: event.get(key) for key in ("event_type", "title", "message", "payload", "occurred_at")}
         return send_webhook(config, self._format_text(event), payload=payload)

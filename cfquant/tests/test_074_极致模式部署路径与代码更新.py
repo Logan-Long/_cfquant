@@ -65,6 +65,24 @@ def web_deployment(deployment, tmp_path, monkeypatch):
     return web, manager, row, infos, root
 
 
+@pytest.mark.parametrize("condition", ["intact", "missing", "corrupt"])
+def test_project_update_reuses_only_intact_packages(web_deployment, condition):
+    web, manager, row, infos, root = web_deployment
+    manager.configure(row, infos)
+    job = next(iter(manager.jobs.values()))
+    generation = job["generation"]
+    package = Path(job["roles"][0]["package_path"])
+    if condition == "missing":
+        package.unlink()
+    elif condition == "corrupt":
+        package.write_bytes(b"broken")
+    result = web.auto_deploy_qmt_core_for_all_accounts(str(SCRIPTS.parent), sync_entry_scripts=True)
+    assert result["summary"]["ok"]
+    refreshed = next(iter(manager.jobs.values()))
+    assert (refreshed["generation"] == generation) == (condition == "intact")
+    assert package.is_file() and package.read_bytes() != b"broken"
+
+
 @pytest.mark.parametrize("action", ["bind", "account_update", "project_update", "startup"])
 def test_selected_lite_replaces_imported_generic_code(action, web_deployment, monkeypatch):
     web, manager, row, infos, root = web_deployment

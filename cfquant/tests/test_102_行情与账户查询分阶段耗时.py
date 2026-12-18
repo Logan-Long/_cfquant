@@ -172,6 +172,108 @@ def test_rpc_concurrent_requests_keep_data_and_timings_isolated(rpc):
     assert rpc.client.request("xtdata.get_full_tick", {"value": 22}) == {"value": 22}
 
 
+def test_public_query_keeps_return_type_and_clears_old_timing(rpc, monkeypatch):
+    from cfquant import xtdata
+    monkeypatch.setattr(xtdata, 'get_client', lambda: rpc.client)
+    meta = {"stale": True}
+    assert xtdata.get_full_tick(["000001.SZ"], response_meta=meta) == {"value": 11}
+    assert "stale" not in meta and meta["qmt"]["native_ms"] == 11
+    assert meta["sdk"]["total_ms"] >= meta["rpc"]["total_ms"]
+    assert meta["center"] == {"available": False, "reason": "center_timing_unavailable"}
+    first_id = meta["request_id"]
+    rpc.respond = False
+    with pytest.raises(CfquantTimeout):
+        xtdata.get_market_data_ex(response_meta=meta)
+    assert meta["request_id"] != first_id and meta["sdk"]["total_ms"] >= 0
+    assert meta["center"]["reason"] == meta["qmt"]["reason"] == "no_response"
+    with pytest.raises(TypeError, match="response_meta"):
+        xtdata.get_full_tick([], response_meta=[])
+
+
+def test_public_trade_queries_and_callback(monkeypatch):
+    from cfquant.xttrader import XtQuantTrader
+    from cfquant.xttype import StockAccount, XtPosition
+    from queue import Queue
+    trader = XtQuantTrader()
+    account = StockAccount("TEST")
+    seen = []
+
+    def request(action, params, timeout=None, **options):
+        seen.append(options)
+        assert "response_meta" not in params
+        if options:
+            options["response_meta"]["request_id"] = action
+        return [{"stock_code": "000001.SZ", "order_id": 27}]
+
+    monkeypatch.setattr(trader, "_get_client", lambda *args: SimpleNamespace(request=request))
+    monkeypatch.setattr(trader, "_register_trader_events", lambda *args: None)
+    meta = {}
+    try:
+        assert isinstance(trader.query_stock_positions(account)[0], XtPosition)
+        assert seen == [{}]
+        for method, args, rpc_name in (
+            (trader.query_stock_position, ("000001.SZ",), "query_stock_positions"),
+            (trader.query_stock_order, (27,), "query_stock_orders"),
+            (trader.query_stock_trades, (), "query_stock_trades"),
+            (trader.query_stock_asset, (), "query_stock_asset"),
+        ):
+            assert method(account, *args, response_meta=meta) is not None
+            assert meta["request_id"] == "xttrader." + rpc_name
+            assert meta["sdk"]["total_ms"] >= 0
+        results = Queue()
+        trader.query_stock_positions_async(account, lambda rows: results.put((rows, dict(meta))),
+                                           response_meta=meta)
+        rows, measured = results.get(timeout=3)
+        assert isinstance(rows[0], XtPosition) and measured["request_id"] == "xttrader.query_stock_positions"
+        assert "sdk" in measured
+    finally:
+        trader.stop()
+
+
+def test_center_preserves_encoded_result_without_reencoding(monkeypatch):
+    raw = protocol.pack_response("id", result={"data": [1.25, {"center_timing": "original"}]},
+                                 meta={"timing": {"qmt": {"available": True}}})
+    msg = protocol.loads_message(raw)
+    monkeypatch.setattr(protocol, "dumps_message", lambda *args: pytest.fail("encoded the response again"))
+    forwarded = protocol.attach_center_timing(raw, msg, {"available": True})
+    assert protocol.loads_message(forwarded) == dict(msg, center_timing={"available": True})
+
+
+def test_whole_quote_updates_metadata_before_original_callback(monkeypatch):
+    from cfquant import diagnostics, market_channel, xtdata
+    data = {"000001.SZ": {"lastPrice": 12}}
+    meta, batches = {}, []
+
+    def subscribe(codes, callback, diagnostic):
+        assert diagnostic
+        callback(dict(schema=diagnostics.SCHEMA, quotes=data, qmt_callback_at_ms=1700000000000,
+                      qmt_push_at_ms=1700000000002))
+        callback(dict(quotes=data))
+        return 123
+
+    monkeypatch.setattr(market_channel, "subscribe", subscribe)
+    sub = xtdata.subscribe_whole_quote(list(data), lambda quotes: batches.append((quotes, dict(meta))),
+                                       response_meta=meta)
+    assert sub == 123 and [quotes for quotes, _ in batches] == [data, data]
+    assert batches[0][1]["qmt_prepare_ms"] == 2 and batches[0][1]["available"]
+    assert not batches[1][1]["available"] and "qmt_prepare_ms" not in meta
+
+
+def test_market_legacy_fallback_keeps_both_requests(monkeypatch):
+    from cfquant import xtdata
+    def request(action, params, response_meta):
+        response_meta["request_id"] = action
+        return {}
+
+    monkeypatch.setattr(xtdata, "get_client", lambda: SimpleNamespace(request=request))
+    monkeypatch.setattr(xtdata, "normalize_market_data_result", lambda *args: None)
+    monkeypatch.setattr(xtdata, "market_data_legacy_shape", lambda *args: "normalized")
+    meta = {}
+    assert xtdata.get_market_data(response_meta=meta) == "normalized"
+    assert meta["first_request"]["request_id"] == "xtdata.get_market_data"
+    assert meta["request_id"] == "xtdata.get_market_data_ex"
+
+
 def test_rpc_old_bridge_and_timeout_do_not_invent_qmt_measurements(rpc):
     rpc.old = True
     old = {}
@@ -313,6 +415,7 @@ def test_coalesced_queries_keep_individual_ids_and_queue_times(monkeypatch, erro
 
     bridge = normal_bridge.NormalQmtBridge(SimpleNamespace(get_trade_detail_data=native), show=False, order_meta_enabled=False)
     bridge.tx = SimpleNamespace(push=lambda kind, raw, client: sent.append(protocol.loads_message(raw)))
+    fake_time.time = lambda: 1700000000 + clock.perf_counter()
     for name in ("first", "second"):
         bridge._handle_raw_from_thread(protocol.pack_request("xttrader.query_stock_asset", {"account_id": "paper"},
                                                              client_id="offline", request_id=name))
@@ -322,6 +425,8 @@ def test_coalesced_queries_keep_individual_ids_and_queue_times(monkeypatch, erro
     assert len(calls) == 1 and len(sent) == 2
     assert [row["id"] for row in sent] == ["first", "second"]
     assert [row["meta"]["timing"]["qmt"]["queue_ms"] for row in sent] == [200, 100]
+    stamps = [row["meta"]["timing"]["qmt"]["received_at"] for row in sent]
+    assert stamps[1] - stamps[0] == pytest.approx(0.1, abs=1e-6)
     assert all(row["meta"]["timing"]["qmt"]["native_ms"] == 7 for row in sent)
     assert all(row["ok"] is not error for row in sent)
 

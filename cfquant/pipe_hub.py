@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 from .flow_control import OrderedSender
+from .channel_load import request_group
 from .diagnostic_context import versioned_message
 
 from .pipe_transport import (
@@ -15,7 +16,7 @@ from .pipe_transport import (
     normalize_pipe_name,
     wait_for_pipe_client,
 )
-from .protocol import loads_message, pack_event, pack_response
+from .protocol import attach_center_timing, loads_message, pack_event, pack_response
 from .version import __version__ as CORE_VERSION
 
 
@@ -55,6 +56,7 @@ class CfquantPipeHub(object):
         self.qmt_channel_by_conn = {}
         self.qmt_conn_meta_by_conn = {}
         self.qmt_registration_conflicts = []
+        self.channel_activity = {}
         self.qmt_lock = threading.RLock()
         try:
             self.qmt_ready_wait_seconds = max(
@@ -270,6 +272,10 @@ class CfquantPipeHub(object):
                     old = target.get(channel)
                     target[channel] = conn
                     self.qmt_channel_by_conn.setdefault(conn, set()).add(channel)
+                    activity = self.channel_activity.setdefault(channel, dict(
+                        channel=channel, connections=0, connected=False, last_heartbeat=None))
+                    if not activity['connected'] and channel in self.qmt_rx_by_channel and channel in self.qmt_tx_by_channel:
+                        activity.update(connected=True, connections=activity['connections'] + 1)
                     if old is not None and old is not conn:
                         old_meta = self.qmt_conn_meta_by_conn.get(old) or {}
                         if not self._same_qmt_instance(old_meta, meta):
@@ -400,10 +406,15 @@ class CfquantPipeHub(object):
 
     def _handle_qmt_heartbeat(self, conn, envelope):
         if self._touch_qmt_conn(conn, envelope):
+            with self.qmt_lock:
+                for channel in self.qmt_channel_by_conn.get(conn, ()):
+                    if self.qmt_tx_by_channel.get(channel) is conn and channel in self.channel_activity:
+                        self.channel_activity[channel]['last_heartbeat'] = time.time()
             self._write_status()
 
     def _handle_api_request(self, conn, envelope):
         api_received_at = time.perf_counter()
+        received_at = time.time()
         raw = envelope.get("payload")
         msg = loads_message(raw)
         if not msg or msg.get("type") != "request":
@@ -414,6 +425,9 @@ class CfquantPipeHub(object):
         if client_id:
             self._remember_client(conn, client_id, receive_conn=False)
         response_conn = self._client_rx_conn(client_id) or conn
+        center = None
+        if msg.get("collect_timing") is True:
+            center = envelope.get("center_timing") or dict(available=True, received_at=received_at)
         with self.state_lock:
             if request_id:
                 self.pending[request_id] = {
@@ -423,6 +437,7 @@ class CfquantPipeHub(object):
                     "request_channel": request_channel,
                     "client_id": client_id,
                     "api_received_at": api_received_at,
+                    "center_timing": center,
                     "forward_done_at": None,
                 }
         qmt, channel_state = self._wait_qmt_ready_conn(request_channel)
@@ -431,6 +446,7 @@ class CfquantPipeHub(object):
                 self.pending.pop(request_id, None)
             self._send_error(
                 response_conn, request_id, "QMT pipe bridge not connected for channel=%s" % request_channel,
+                center_timing=center,
                 code="QMT_BRIDGE_NOT_CONNECTED", request_channel=request_channel,
                 retry_when="bridge_connected", channel_state=channel_state,
             )
@@ -439,6 +455,9 @@ class CfquantPipeHub(object):
             pending = self.pending.get(request_id)
             if pending:
                 pending["qmt_conn"] = qmt
+                if center is not None:
+                    center["forward_at"] = time.time()
+                    pending["forward_started"] = time.perf_counter()
         forward_start = time.perf_counter()
         try:
             self._send_delivery(
@@ -449,6 +468,7 @@ class CfquantPipeHub(object):
                 action=msg.get("action"),
                 request_id=request_id,
                 delivery_kind="request",
+                collect_timing=center is not None,
             )
         except Exception as e:
             self._drop_conn(qmt)
@@ -458,6 +478,7 @@ class CfquantPipeHub(object):
                 response_conn,
                 request_id,
                 "QMT pipe bridge send failed for channel=%s error=%s" % (request_channel, e),
+                center_timing=center,
             )
             return
         forward_done = time.perf_counter()
@@ -479,8 +500,9 @@ class CfquantPipeHub(object):
         self._write_status()
 
     def _handle_qmt_publish(self, conn, envelope):
-        self._touch_qmt_conn(conn, envelope)
+        response_received_at = time.time()
         qmt_received_at = time.perf_counter()
+        self._touch_qmt_conn(conn, envelope)
         raw = envelope.get("payload")
         # New QMT publishers explicitly identify already encoded events. The
         # original payload is forwarded unchanged; legacy publishers still parse.
@@ -560,6 +582,11 @@ class CfquantPipeHub(object):
         if target is not None:
             try:
                 if pending:
+                    center = pending.get("center_timing")
+                    if center is not None:
+                        center.update(response_received_at=response_received_at, reply_at=time.time(),
+                                      roundtrip_ms=round((qmt_received_at - pending["forward_started"]) * 1000, 3))
+                        raw = attach_center_timing(raw, msg, center)
                     self._send_delivery(
                         target,
                         raw,
@@ -593,11 +620,15 @@ class CfquantPipeHub(object):
             subscription_id=payload.get("subscription_id") or payload.get("subscribe_id"),
         )
 
-    def _send_error(self, conn, request_id, message, **details):
+    def _send_error(self, conn, request_id, message, center_timing=None, **details):
         try:
+            meta = None
+            if center_timing is not None:
+                meta = dict(timing=dict(center=dict(center_timing, reply_at=time.time())))
             self._send_delivery(
                 conn,
-                pack_response(request_id, ok=False, error=dict(details, type="ConnectionError", message=message)),
+                pack_response(request_id, ok=False, error=dict(details, type="ConnectionError", message=message),
+                              meta=meta),
             )
         except Exception as e:
             self._log("pipe error delivery failed: %s" % e)
@@ -612,6 +643,7 @@ class CfquantPipeHub(object):
         action=None,
         request_id=None,
         delivery_kind="delivery",
+        collect_timing=False,
     ):
         delivery_context = {
             "kind": delivery_kind,
@@ -626,6 +658,8 @@ class CfquantPipeHub(object):
             "request_channel": request_channel,
             "client_id": client_id,
         }
+        if collect_timing:
+            envelope["collect_timing"] = True
         with self._senders_lock:
             sender = self._senders.get(conn)
             if sender is None:
@@ -781,6 +815,10 @@ class CfquantPipeHub(object):
             meta = self.qmt_conn_meta_by_conn.get(conn) or {}
             qmt_conn_registered = bool(channels or conn in self.qmt_conn_meta_by_conn)
             qmt_pair_peers = self._qmt_pair_peers_locked(conn, channels, meta)
+            for channel in channels:
+                if channel in self.channel_activity and (self.qmt_rx_by_channel.get(channel) is conn or
+                                                         self.qmt_tx_by_channel.get(channel) is conn):
+                    self.channel_activity[channel]['connected'] = False
             self._detach_qmt_conn_locked(conn)
             if qmt_conn_registered:
                 close_qmt_conns.append(conn)
@@ -1049,6 +1087,7 @@ class CfquantPipeHub(object):
                 for conn, meta in self.qmt_conn_meta_by_conn.items()
             }
             qmt_registration_conflicts = list(self.qmt_registration_conflicts)
+            activity = [dict(row) for row in self.channel_activity.values()]
         qmt_rx_channels = sorted(set(qmt_rx_by_channel.keys()))
         qmt_tx_channels = sorted(set(qmt_tx_by_channel.keys()))
         qmt_channels = sorted(set(qmt_rx_channels) | set(qmt_tx_channels))
@@ -1079,15 +1118,30 @@ class CfquantPipeHub(object):
                 "rx": self._public_qmt_meta(rx_meta, now, now_mono),
                 "tx": self._public_qmt_meta(tx_meta, now, now_mono),
             }
+        for row in activity:
+            state = qmt_channel_states.get(row['channel'], {})
+            row['status'] = state.get('status', 'offline')
+            row['reconnects'] = max(0, row.pop('connections') - 1)
+            row.pop('connected')
+            row['pid'] = (state.get('tx') or {}).get('process_id')
         with self.state_lock:
             pending_ids = list(self.pending.keys())[-20:]
             pending_count = len(self.pending)
+            forwarded = [(item.get('action'), item['forward_done_at']) for item in self.pending.values()
+                         if item.get('forward_done_at')]
             client_count = len(set(self.client_by_id.values()))
+        waiting = {}
+        for action, sent in forwarded:
+            group = request_group(str(action or ''))
+            waiting[group] = waiting.get(group, 0) + 1
+        oldest = min((sent for _, sent in forwarded), default=None)
         return {
             "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
             "pipe_name": self.pipe_name,
             "core_version": CORE_VERSION,
             "hub_status_schema": 3,
+            "sampled_at": now,
+            "channel_activity": activity,
             "center": self.center.status() if self.center is not None else None,
             "running": self.running,
             "pid": os.getpid(),
@@ -1103,6 +1157,8 @@ class CfquantPipeHub(object):
             "qmt_registration_conflicts": qmt_registration_conflicts[-50:],
             "qmt_connected": bool(qmt_ready_channels),
             "pending_count": pending_count,
+            "waiting_by_group": waiting,
+            "oldest_reply_ms": round((time.perf_counter() - oldest) * 1000, 2) if oldest else 0,
             "pending_ids": pending_ids,
             "api_client_count": client_count,
         }
@@ -1118,13 +1174,15 @@ class CfquantPipeHub(object):
                 self._status_thread.start()
 
     def _status_loop(self):
+        last_write = 0
         while not self._status_stop.is_set():
             self._status_dirty.wait(self.status_interval)
             if self._status_stop.is_set():
                 break
-            if self._status_dirty.is_set():
+            if self._status_dirty.is_set() or time.monotonic() - last_write >= 2:
                 self._status_dirty.clear()
                 self._persist_status()
+                last_write = time.monotonic()
             with self._senders_lock:
                 senders = list(self._senders.items())
             for conn, sender in senders:

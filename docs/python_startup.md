@@ -5,7 +5,7 @@
 使用 Python 3.8 或更高版本。在解压后的项目根目录执行，安装和启动须使用同一个解释器：
 
 ```powershell
-python -m pip install -r requirements.txt --index-url https://pypi.org/simple
+python -m pip install -r requirements.txt --index-url https://pypi.tuna.tsinghua.edu.cn/simple
 python main.py
 ```
 
@@ -50,11 +50,12 @@ python main.py --home D:\cfquant_state --config D:\cfquant_state\runtime\config\
 
 ## 自动安装的备用源
 
-启动安装助手、外部 SDK 安装及使用同一安装助手的维护操作，默认按以下顺序独立尝试：
+启动安装助手优先检查项目根目录的 `wheelhouse`。仅将从可信来源下载并核对过的依赖放入此目录。未找到 wheel 或缺包时，默认按以下顺序独立尝试：
 
-1. PyPI：`https://pypi.org/simple`
+1. 清华：`https://pypi.tuna.tsinghua.edu.cn/simple`
 2. 阿里云：`https://mirrors.aliyun.com/pypi/simple`
-3. 清华：`https://pypi.tuna.tsinghua.edu.cn/simple`
+3. CFQuant 官网：`https://cfquant.org/wheels/simple/`（Windows x64 项目依赖，不是通用 PyPI 镜像）
+4. PyPI：`https://pypi.org/simple`
 
 连接、证书、源端 HTTP 错误、超时或镜像缺包时切换下一源，成功后停止。不会通过 `--extra-index-url` 同时合并这些源；本地构建错误或权限错误直接保留失败结果。连接默认超时 10 秒、源内重试 0 次；每次 pip 执行也有进程超时，全部失败时返回错误及尝试记录。
 
@@ -66,6 +67,38 @@ $env:CFQUANT_PIP_INDEX_URLS = "https://mirrors.aliyun.com/pypi/simple;https://py
 ```
 
 源选择优先级为 `CFQUANT_PIP_INDEX_URLS`、`CFQUANT_PIP_INDEX_URL`、`PIP_INDEX_URL`、默认列表。显式设置单源时只访问该源；企业源需要备用源时请显式配置完整列表。空的 `CFQUANT_PIP_INDEX_URL` 表示交给 pip 自己的配置处理。助手不会改写用户全局 pip 配置。
+
+## 离线安装源码运行依赖
+
+使用标准 Windows x64 CPython 3.8 至 3.14 时，可从 [官网离线依赖下载页](https://cfquant.org/wheels/) 选择与 `python -V` 对应的版本。使用 `Get-FileHash .\cfquant-windows-x64-cp312.zip -Algorithm SHA256`（以 3.12 为例）核对页面提供的 SHA256 清单后解压。推荐在独立虚拟环境中，进入解压目录执行：
+
+```powershell
+python -m pip install --no-index --find-links=wheelhouse --require-hashes -r requirements-lock.txt
+```
+
+然后进入源码目录执行 `python main.py`。官网包不含项目源码或 QMT 运行库。旧版本启动助手如需只用官网源，可以在项目目录的 PowerShell 中执行：
+
+```powershell
+$env:CFQUANT_PIP_INDEX_URLS = "https://cfquant.org/wheels/simple/"
+.\start_cfquant.bat
+```
+
+### 自行准备依赖
+
+在与目标机操作系统、CPU 架构及 Python 主次版本一致的联网机器上，使用同一版项目的 `requirements.txt` 下载依赖：
+
+```powershell
+python -m pip download --only-binary=:all: --dest wheelhouse -r requirements.txt --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+下载成功后，将整个 `wheelhouse` 目录放到离线机器的项目根目录，执行：
+
+```powershell
+python -m pip install --no-index --find-links=wheelhouse -r requirements.txt
+python main.py
+```
+
+这只准备源码启动所需的 Python 依赖，不包含 QMT 运行库，也不执行批处理的项目安装和升级。
 
 ## 手动 pip 安装遇到故障
 

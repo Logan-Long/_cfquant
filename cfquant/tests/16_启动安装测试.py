@@ -208,6 +208,8 @@ def test_run_editable_install_reports_success(monkeypatch, tmp_path):
 
 
 def test_run_editable_install_runs_requirements_before_editable(monkeypatch, tmp_path):
+    monkeypatch.setattr(_editable_install, "_dependency_inventory", lambda *args: [
+        ("pycryptodome", "pycryptodome>=3.20", None), ("pandas", "pandas", "2.0")])
     (tmp_path / "pyproject.toml").write_text("[project]\nname = 'cfquant'\n", encoding="utf-8")
     (tmp_path / "requirements.txt").write_text("pycryptodome>=3.20\n", encoding="utf-8")
     calls = []
@@ -230,17 +232,17 @@ def test_run_editable_install_runs_requirements_before_editable(monkeypatch, tmp
 
     assert result["ok"] is True
     assert result["requirements_install"]["attempted"] is True
-    assert result["requirements_install"]["command"][
-        result["requirements_install"]["command"].index("-r") + 1
-    ] == "requirements.txt"
+    assert result["requirements_install"]["command"][-1] == "pycryptodome>=3.20"
     assert len(calls) == 2
-    assert "-r" in calls[0][0]
+    assert "-r" not in calls[0][0] and "pandas" not in calls[0][0]
     assert "--editable" not in calls[0][0]
     assert "--editable" in calls[1][0]
     assert "--no-deps" in calls[1][0]
 
 
 def test_run_editable_install_skips_dependency_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(_editable_install, "_dependency_inventory", lambda *args: [
+        ("pycryptodome", "pycryptodome>=3.20", None)])
     (tmp_path / "pyproject.toml").write_text("[project]\nname = 'cfquant'\n", encoding="utf-8")
     (tmp_path / "requirements.txt").write_text("pycryptodome>=3.20\n", encoding="utf-8")
     calls = []
@@ -252,7 +254,7 @@ def test_run_editable_install_skips_dependency_failure(monkeypatch, tmp_path):
             pass
 
         result = Result()
-        if "-r" in args:
+        if "pycryptodome>=3.20" in args:
             result.returncode = 7
             result.stdout = "requirements failed\n"
         else:

@@ -11,6 +11,7 @@ import uuid
 from .channels import channels_for_bridge, normalize_bridge_id
 from .config import get_config
 from .flow_control import KeyedExecutor
+from .channel_load import ChannelLoad, request_group
 from .protocol import dumps_message, loads_message, pack_response, pack_event
 from .pipe_transport import loads_pipe_message
 from .xtconstant import ACCOUNT_TYPE_DICT
@@ -121,6 +122,8 @@ class CenterRoutes:
             chosen = [row for row in matches if row['account_key'] == preferred]
             if not chosen and data_action:
                 chosen = [row for row in matches if row.get('data_provider')]
+            if not chosen and not bridge and action == 'xtdata.subscribe_whole_quote':
+                chosen = [row for row in matches if row['account_key'] == config.get('default_account_key')]
             if chosen:
                 matches = chosen
         if len(matches) > 1 and bridge and not aid and not key and not action.startswith(('xttrader.', 'cftrader.')):
@@ -249,6 +252,7 @@ class BridgeCenter:
         self.stop_event = threading.Event()
         self.thread = None
         self.executor = KeyedExecutor(workers=8, max_pending=1024, name='cfquant-center-query')
+        self.channel_load = ChannelLoad()
         self.trade_executor = KeyedExecutor(workers=8, max_pending=512, name='cfquant-center-trade')
         self.control_executor = KeyedExecutor(workers=2, max_pending=128, name='cfquant-center-control')
         self.service_queues = ServiceQueues()
@@ -256,6 +260,7 @@ class BridgeCenter:
         self.clients = {}
         self.event_channels = set()
         self.legacy_clients = {}
+        self.download_activity = {}
         self.batch_clients = {}
         self.batch_last_seen = {}
         self.lock = threading.RLock()
@@ -346,10 +351,11 @@ class BridgeCenter:
             return True
         if channel != CENTER_CHANNEL:
             return False
+        received_at = time.time()
         msg = loads_message(body)
         if not msg or msg.get('type') != 'request' or not (msg.get('client_id') or msg.get('reply_channel')):
             raise ValueError('invalid center RPC request')
-        self.enqueue(msg, lambda error: self._reply(msg, error=error))
+        self.enqueue(msg, lambda error: self._reply(msg, error=error), received_at=received_at)
         return True
 
     def _refresh_quote_demand(self):
@@ -365,22 +371,57 @@ class BridgeCenter:
 
 
 
-    def _reply(self, msg, result=None, error=None):
-        self.publish('response', pack_response(msg.get('id'), ok=error is None, result=result, error=error),
+    def _forward_socket_event(self, target, channel, event):
+        meta = event.get('meta') or {}
+        data = event.get('data') or {}
+        if (isinstance(meta, dict) and isinstance(data, dict) and meta.get('download') is True
+                and meta.get('bridge_id')):
+            finished = data.get('finished')
+            total = data.get('total')
+            job = meta.get('job_id') or event.get('event')
+            if job:
+                with self.lock:
+                    previous = self.download_activity.get(channel)
+                    counts = type(finished) is int and type(total) is int and total > 0
+                    if meta.get('stage') in ('error', 'request_done', 'done') or (counts and finished >= total):
+                        if previous and previous[0] == job:
+                            self.download_activity.pop(channel, None)
+                    elif meta.get('stage') in ('progress', 'batch_done') and counts and 0 < finished < total:
+                        if not previous or previous[0] != job or finished > previous[1]:
+                            self.download_activity[channel] = (job, finished, time.monotonic(), meta['bridge_id'])
+        self.publish('event', dumps_message(event), target)
+
+    def _reply(self, msg, result=None, error=None, qmt=None):
+        center = msg.get('_center_timing')
+        meta = None
+        if center is not None:
+            timing = dict(center=dict(center, reply_at=time.time()))
+            if qmt is not None:
+                timing['qmt'] = qmt
+            meta = dict(timing=timing)
+        self.publish('response', pack_response(msg.get('id'), ok=error is None, result=result, error=error, meta=meta),
                      msg.get('client_id') or msg.get('reply_channel'))
 
-    def enqueue(self, msg, reject):
+    def enqueue(self, msg, reject, received_at=None):
         entered = time.monotonic()
+        msg.pop('_center_timing', None)
+        if msg.get('collect_timing') is True:
+            msg['_center_timing'] = dict(available=True, received_at=received_at or time.time())
         action = str(msg.get('action') or '')
         def execute():
-            remaining = float(msg.get('timeout') or 15) - (time.monotonic() - entered)
+            queued = time.monotonic() - entered
+            if '_center_timing' in msg:
+                msg['_center_timing'].update(dispatch_at=time.time(), queue_ms=round(queued * 1000, 3))
+            remaining = float(msg.get('timeout') or 15) - queued
             if remaining <= 0:
                 raise TimeoutError('request expired in center queue before execution')
             self.handle(dict(msg, timeout=remaining))
+        execute.load_group = request_group(action)
+        self.channel_load.record(msg, action, execute.load_group)
         try:
             if action in SERVICE_ACTIONS:
                 self.service_queues.submit(msg, execute, reject)
-            elif action in ('cfquant.ping', 'cfquant.center.route', 'cfquant.account_subscription_status'):
+            elif action in ('cfquant.ping', 'cfquant.status', 'cfquant.center.route', 'cfquant.account_subscription_status'):
                 self.control_executor.submit([msg.get('client_id')], execute, reject)
             elif action.startswith(('xttrader.', 'cftrader.')) and not action.startswith('xttrader.query_'):
                 params = msg.get('params') or {}
@@ -465,6 +506,7 @@ class BridgeCenter:
                 if action in ('xttrader.subscribe', 'cfquant.account_subscription_status'):
                     self.event_channels.add(route['event_channel'])
             forward = dict(msg)
+            center = forward.pop('_center_timing', None)
             params.pop('_center_request_channel', None)
             params.pop('_center_transport_mode', None)
             if action.startswith('qmt_inner.'):
@@ -488,14 +530,29 @@ class BridgeCenter:
                                                 hashlib.sha256(route['request_channel'].encode()).hexdigest()[:12],
                                                 request_channel=route['request_channel'])
                         if not shared:
-                            upstream.add_callback('__event__', lambda event, target=client:
-                                                  self.publish('event', dumps_message(event), target))
+                            upstream.add_callback('__event__', lambda event, target=client, channel=route['request_channel']:
+                                                  self._forward_socket_event(target, channel, event))
                         self.legacy_clients[legacy_key] = upstream
-                result = upstream.request(action, params, timeout=float(msg.get('timeout') or 15))
-                self._reply(msg, result=result)
+                options = {}
+                if center is not None:
+                    options['response_meta'] = {}
+                    center['forward_at'] = time.time()
+                try:
+                    result = upstream.request(action, params, timeout=float(msg.get('timeout') or 15), **options)
+                except Exception as error:
+                    result, failure = None, error
+                else:
+                    failure = None
+                upstream_meta = options.get('response_meta', {})
+                rpc = upstream_meta.get('rpc') or {}
+                if center is not None and rpc.get('response_received'):
+                    center.update(response_received_at=rpc['received_at'], roundtrip_ms=rpc['wait_ms'])
+                self._reply(msg, result=result, error=failure, qmt=upstream_meta.get('qmt'))
                 return
-            self.hub._handle_api_request(endpoint, dict(payload=dumps_message(forward),
-                client_id=client, request_channel=route['request_channel']))
+            envelope = dict(payload=dumps_message(forward), client_id=client, request_channel=route['request_channel'])
+            if center is not None:
+                envelope['center_timing'] = center
+            self.hub._handle_api_request(endpoint, envelope)
         except Exception as error:
             self._reply(msg, error=error)
 
@@ -554,7 +611,11 @@ class BridgeCenter:
 
     def status(self):
         tx = self.tx
+        with self.lock:
+            progress = {channel: dict(bridge_id=row[3], at=row[2]) for channel, row in self.download_activity.items()
+                        if time.monotonic() - row[2] < 30}
         return dict(running=not self.stop_event.is_set(), connected=bool(tx and tx.running),
+                    socket_download_progress=progress,
                     transport='tcp', tcp=tx.status() if tx else {},
                     quote_batches=self.quote_batches, last_quote_at=self.last_quote_at,
                     quote_consumers=tx.subscriber_count('all_gp_hq') if tx else 0,
@@ -563,7 +624,7 @@ class BridgeCenter:
                     trade_requests=self.trade_executor.status(), control_requests=self.control_executor.status(),
                     service_requests=self.service_queues.status(),
                     services=self.hub.services.status() if getattr(self.hub, 'services', None) else None,
-                    reply_clients=len(self.clients))
+                    reply_clients=len(self.clients), channel_load=self.channel_load.snapshot())
 
     def close(self):
         self.stop_event.set()

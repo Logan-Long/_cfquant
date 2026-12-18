@@ -1,4 +1,4 @@
-const FRONTEND_VERSION = '0.2.97';
+const FRONTEND_VERSION = '0.2.99';
 
 const state = {
   accountId: '',
@@ -60,8 +60,6 @@ const state = {
   downloadEvents: [],
   downloadStartedAt: 0,
   downloadRequestDoneAt: 0,
-  downloadProgressTimer: null,
-  taskProgressKind: 'download',
   serverAccess: null,
   webAuthToken: '',
   webAuthStatus: null,
@@ -1689,7 +1687,7 @@ const API_ENDPOINTS = [
     path: '/api/diagnostics/quotes/subscribe',
     desc: '复用项目共享全推行情，诊断订阅可独立取消。分别显示行情时间 → QMT 回调入口、行情时间 → Web 接收回调，以及 QMT 发送前 → Web 接收回调的时间差。默认订阅 SH,SZ,BJ 全市场，也可填写证券代码筛选回调范围。保留本批全部数据，支持分页、代码筛选、排序和导出。订阅后点击“连接推送”；可暂停刷新以检查某一批数据。',
     defaults: { channel: 'normal', markets: 'SH,SZ,BJ', timeout: String(API_DEBUG_QMT_TIMEOUT_SECONDS) },
-    fields: ['bridge_id', 'whole_quote_channel', 'markets', 'timeout'],
+    fields: ['whole_quote_channel', 'markets', 'timeout'],
   },
   {
     id: 'quote_subscribe_whole',
@@ -1699,7 +1697,7 @@ const API_ENDPOINTS = [
     path: '/api/quotes/whole/subscribe',
     desc: '按市场或证券代码列表订阅全推行情，支持 WebSocket 行情回调。已有共享订阅时自动复用其行情源，页面显示实际来源；订阅后点击“连接推送”，已过期的页面订阅会自动恢复。',
     defaults: { channel: 'normal', markets: 'SH,SZ,BJ', timeout: String(API_DEBUG_QMT_TIMEOUT_SECONDS) },
-    fields: ['bridge_id', 'whole_quote_channel', 'markets', 'timeout'],
+    fields: ['whole_quote_channel', 'markets', 'timeout'],
   },
   {
     id: 'quote_latest',
@@ -1759,7 +1757,7 @@ const API_ENDPOINTS = [
     title: 'WebSocket 行情',
     method: 'WS',
     path: '/ws/quotes',
-    desc: '实时接收全推行情事件，可按订阅 ID 过滤。',
+    desc: '接收单股或全推行情事件，网页调试需要有效的订阅 ID。',
     fields: ['quote_subscribe_id'],
   },
   {
@@ -1823,16 +1821,6 @@ const API_ENDPOINTS = [
     desc: '按大 QMT 官方能力读取并校验本地财务数据。财务数据需要先在 QMT 客户端“数据管理 - 财务数据下载”中下载，脚本侧不提供真正下载函数。',
     defaults: { channel: 'normal', stock_code: '000001.SZ', table: 'ASHAREBALANCESHEET', fields: 'fix_assets', mode: 'raw', report_type: 'report_time', timeout: String(API_DEBUG_QMT_TIMEOUT_SECONDS) },
     fields: ['bridge_id', 'channel', 'stock_code', 'financial_table', 'financial_fields', 'financial_mode', 'start_time', 'end_time', 'report_type', 'timeout'],
-  },
-  {
-    id: 'data_export',
-    group: 'data',
-    title: '导出交易数据',
-    method: 'POST',
-    path: '/api/trade/export-data',
-    desc: '调用 QMT xttrader.export_data 导出指定账号的数据。导出耗时较长时会显示任务进度，避免误判为失败。',
-    defaults: { channel: 'trade', result_path: 'D:\\cfquant_export', data_type: 'order', user_param_json: '{}', timeout: String(API_DEBUG_QMT_TIMEOUT_SECONDS) },
-    fields: ['bridge_id', 'trade_channel', 'account_id', 'account_type', 'export_result_path', 'export_data_type', 'start_time', 'end_time', 'export_user_param_json', 'timeout'],
   },
   {
     id: 'quote_unsubscribe',
@@ -2231,9 +2219,6 @@ const API_FIELD_META = {
   financial_fields: { label: '财务字段', type: 'text', placeholder: 'fix_assets 或 ASHAREBALANCESHEET.fix_assets', param: 'fields' },
   financial_mode: { label: '财务模式', type: 'financial_mode', param: 'mode' },
   report_type: { label: '报表时间', type: 'report_type' },
-  export_result_path: { label: '导出目录', type: 'text', placeholder: 'D:\\cfquant_export', param: 'result_path', wide: true },
-  export_data_type: { label: '导出数据类型', type: 'text', placeholder: 'order / deal / position / account', param: 'data_type' },
-  export_user_param_json: { label: '导出参数 JSON', type: 'textarea', placeholder: '{"remark":"cfquant"}', param: 'user_param_json', wide: true },
   transport_mode: { label: '通信模式', type: 'transport_mode' },
 };
 
@@ -2281,10 +2266,6 @@ const API_PARAM_DOCS = {
   fields: '财务字段列表，多个字段用英文逗号分隔。可填 fix_assets，服务端会与 table 组合；也可直接填 ASHAREBALANCESHEET.fix_assets。',
   mode: '财务查询模式，filled 调用 get_financial_data，raw 调用 get_raw_financial_data。',
   report_type: '报表时间类型，announce_time 按公告日期，report_time 按报告期。',
-  result_path: '导出结果目录，必须是 QMT 所在机器可访问的本地路径。',
-  data_type: '导出数据类型，按 QMT export_data 支持值填写，例如 order、deal、position、account 等。',
-  user_param: '导出附加参数 JSON 对象，不需要时填 {}。',
-  user_param_json: '导出附加参数 JSON 对象，不需要时填 {}。页面会在发送前转换为 user_param。',
   transport_mode: '运行模式：lite 为默认极致模式；lite_advanced 为 ctypes 高级模式；socket 为 socket 高级模式。旧值 ctypes 仅兼容已有配置。',
 };
 
@@ -2363,15 +2344,6 @@ const API_RETURN_DOCS = {
     ['progress_ws_path', '本次任务对应的 WebSocket 进度地址'],
     ['channel', '实际调用通道'],
     ['fallback', '是否从极速回退到普通 QMT'],
-  ],
-  data_export: [
-    ['job_id', '导出任务 ID，用于页面进度展示'],
-    ['result_path', 'QMT 侧导出的目标目录'],
-    ['data_type', '导出的数据类型'],
-    ['result', '底层 export_data 返回值'],
-    ['latency_ms', '请求耗时'],
-    ['channel', '实际调用通道'],
-    ['fallback', '是否从高级模式回退'],
   ],
   quote_unsubscribe: [
     ['subscribe_id', '已取消的订阅 ID'],
@@ -4386,14 +4358,6 @@ function isDownloadEndpoint(endpoint) {
   return !!endpoint && ['history_download', 'financial_download', 'qmt_python_runtime_download'].includes(endpoint.id);
 }
 
-function isExportEndpoint(endpoint) {
-  return !!endpoint && endpoint.id === 'data_export';
-}
-
-function isTaskProgressEndpoint(endpoint) {
-  return isDownloadEndpoint(endpoint) || isExportEndpoint(endpoint);
-}
-
 function isQuoteSubscriptionEndpoint(endpoint) {
   return !!endpoint && ['quote_latency', 'quote_subscribe_whole', 'quote_subscribe_single', 'quote_unsubscribe'].includes(endpoint.id);
 }
@@ -4451,7 +4415,7 @@ function apiEndpointChannel(endpoint) {
   if (!endpoint || endpoint.method === 'WS' || endpoint.method === 'DOC') return '';
   if (endpoint.id === 'callbacks') return '';
   if (isDownloadEndpoint(endpoint) || isQuoteSubscriptionEndpoint(endpoint)) return 'normal';
-  if (isExportEndpoint(endpoint) || (endpoint.group || '') === 'trade') return 'trade';
+  if ((endpoint.group || '') === 'trade') return 'trade';
   return endpointHasChannelField(endpoint) ? selectedChannel() : '';
 }
 
@@ -4618,19 +4582,13 @@ function updateQuoteLivePanel(endpoint) {
 function updateDownloadProgressPanel(endpoint) {
   const panel = $('downloadProgressPanel');
   if (!panel) return;
-  const show = isTaskProgressEndpoint(endpoint) || !!state.downloadJobId;
+  const show = isDownloadEndpoint(endpoint) || !!state.downloadJobId;
   panel.classList.toggle('hidden', !show);
   if (show) renderDownloadProgress();
 }
 
 function newDownloadJobId(endpointId) {
   return `${endpointId || 'download'}_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
-}
-
-function clearTaskProgressTimer() {
-  if (!state.downloadProgressTimer) return;
-  window.clearInterval(state.downloadProgressTimer);
-  state.downloadProgressTimer = null;
 }
 
 function closeDownloadSocket() {
@@ -4645,8 +4603,6 @@ function closeDownloadSocket() {
 
 function beginDownloadProgress(jobId, requestBody = {}, endpoint = apiEndpointById(state.apiEndpointId)) {
   closeDownloadSocket();
-  clearTaskProgressTimer();
-  state.taskProgressKind = 'download';
   state.downloadJobId = String(jobId || '');
   state.downloadJobStatus = 'connecting';
   state.downloadEvents = [];
@@ -4696,46 +4652,6 @@ function beginDownloadProgress(jobId, requestBody = {}, endpoint = apiEndpointBy
       renderDownloadProgress();
     }
   };
-}
-
-function beginExportProgress(jobId, requestBody = {}, endpoint = apiEndpointById(state.apiEndpointId)) {
-  closeDownloadSocket();
-  clearTaskProgressTimer();
-  state.taskProgressKind = 'export';
-  state.downloadJobId = String(jobId || '');
-  state.downloadJobStatus = 'running';
-  state.downloadEvents = [{
-    event: 'xttrader:export_progress',
-    meta: {
-      job_id: state.downloadJobId,
-      stage: 'running',
-      task_kind: 'export',
-      bridge_id: requestBody.bridge_id || selectedBridge(),
-      account_id: requestBody.account_id || '',
-    },
-    data: {
-      percent: 8,
-      message: '导出请求已提交，等待 QMT 返回结果。',
-    },
-    received_at: Date.now() / 1000,
-  }];
-  state.downloadStartedAt = Date.now();
-  state.downloadRequestDoneAt = 0;
-  updateDownloadProgressPanel(endpoint);
-  renderDownloadProgress();
-  state.downloadProgressTimer = window.setInterval(() => {
-    if (downloadStatusIsTerminal(state.downloadJobStatus)) {
-      clearTaskProgressTimer();
-      return;
-    }
-    const latest = state.downloadEvents[0];
-    if (!latest || !latest.data) return;
-    const current = Number(latest.data.percent || 0);
-    latest.data.percent = Math.min(92, current + Math.max(1, Math.round((92 - current) * 0.08)));
-    latest.data.message = 'QMT 正在导出数据，页面会在完成后自动更新。';
-    latest.received_at = Date.now() / 1000;
-    renderDownloadProgress();
-  }, 900);
 }
 
 function handleDownloadSocketPayload(payload) {
@@ -4820,37 +4736,13 @@ function finishDownloadRequest(payload, error = null) {
     .catch((pollError) => log('下载进度拉取失败', { error: pollError.message }));
 }
 
-function finishExportProgress(payload, error = null) {
-  if (!state.downloadJobId) return;
-  clearTaskProgressTimer();
-  state.downloadRequestDoneAt = Date.now();
-  appendDownloadEvent({
-    event: 'xttrader:export_progress',
-    meta: {
-      job_id: state.downloadJobId,
-      stage: error || (payload && payload.ok === false) ? 'error' : 'done',
-      task_kind: 'export',
-    },
-    data: error ? {
-      percent: 100,
-      error: error.message,
-    } : {
-      percent: 100,
-      message: '导出请求已返回，结果已写入 QMT 侧指定目录。',
-    },
-    received_at: Date.now() / 1000,
-  });
-}
-
 function clearDownloadProgress() {
   closeDownloadSocket();
-  clearTaskProgressTimer();
   state.downloadJobId = '';
   state.downloadJobStatus = 'idle';
   state.downloadEvents = [];
   state.downloadStartedAt = 0;
   state.downloadRequestDoneAt = 0;
-  state.taskProgressKind = 'download';
   renderDownloadProgress();
   updateDownloadProgressPanel(apiEndpointById(state.apiEndpointId));
 }
@@ -4922,18 +4814,6 @@ function downloadEventSummary(event) {
 }
 
 function downloadStatusText() {
-  if (state.taskProgressKind === 'export') {
-    const map = {
-      idle: '未开始',
-      running: '导出中',
-      request_done: '导出请求已返回',
-      done: '导出已完成',
-      error: '导出失败',
-      socket_error: '进度连接错误',
-      socket_closed: '进度连接已断开',
-    };
-    return map[state.downloadJobStatus] || state.downloadJobStatus || '未开始';
-  }
   const map = {
     idle: '未开始',
     connecting: '正在连接进度回调',
@@ -4957,10 +4837,9 @@ function renderDownloadProgress() {
   const meta = $('downloadProgressMeta');
   const bar = $('downloadProgressBar');
   const eventsBox = $('downloadProgressEvents');
-  const isExport = state.taskProgressKind === 'export';
   const latest = state.downloadEvents[0] || null;
   const percent = latest ? downloadEventPercent(latest) : null;
-  if (progressTitle) progressTitle.textContent = isExport ? '导出进度' : '任务进度';
+  if (progressTitle) progressTitle.textContent = '任务进度';
   if (status) status.textContent = downloadStatusText();
   if (job) job.textContent = state.downloadJobId || '--';
   if (bar) {
@@ -4978,7 +4857,7 @@ function renderDownloadProgress() {
     eventsBox.innerHTML = state.downloadEvents.slice(0, 8).map((event) => {
       const time = event.received_at ? new Date(Number(event.received_at) * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : nowText();
       return `<div><span>${esc(time)}</span><strong>${esc(downloadEventSummary(event))}</strong></div>`;
-    }).join('') || `<div><span>--</span><strong>${isExport ? '等待导出任务开始' : '暂无下载回调'}</strong></div>`;
+    }).join('') || `<div><span>--</span><strong>暂无下载回调</strong></div>`;
   }
 }
 
@@ -7348,7 +7227,7 @@ function applyProjectUpdateOperation(operation, progress = state.qmtUpdateProgre
     if (operation.bytes_per_second > 0) progress.metrics += ` · ${mb(operation.bytes_per_second)}/秒`;
     progress.phaseProgress = totalBytes > 0 ? Math.min(100, bytes / totalBytes * 100) : null;
   } else if (operation.completed_files != null) {
-    const count = Number(operation.completed_files), total = Number(operation.total_files);
+    const count = Number(operation.completed_files), total = operation.total_files == null ? -1 : Number(operation.total_files);
     progress.metrics = `已处理 ${count}${total >= 0 ? ` / ${total}` : ''} 个文件或目录`;
     progress.phaseProgress = total > 0 ? Math.min(100, count / total * 100) : null;
   } else {
@@ -8049,19 +7928,11 @@ function currentApiRequest(endpoint = apiEndpointById(state.apiEndpointId), form
   delete params.credit_order_action;
   if (['quote_subscribe_whole', 'quote_latency'].includes(endpoint.id)) {
     params.channel = 'normal';
-    params.markets = String(params.markets ?? 'SH,SZ,BJ')
+    params.code_list = String(params.markets ?? 'SH,SZ,BJ')
       .split(/[,，]/)
       .map((item) => item.trim())
       .filter(Boolean);
-  }
-  if (endpoint.id === 'data_export') {
-    try {
-      params.user_param = params.user_param_json ? JSON.parse(params.user_param_json) : {};
-      delete params.user_param_json;
-    } catch (error) {
-      params.user_param = {};
-      params.user_param_json_error = error.message;
-    }
+    delete params.markets;
   }
   ['code_list', 'stock_list', 'field_list'].forEach((name) => {
     if (params[name] !== undefined && typeof params[name] === 'string') {
@@ -8145,6 +8016,14 @@ function maskApiKey(value) {
 
 function updateApiRequestPreview() {
   const endpoint = apiEndpointById(state.apiEndpointId);
+  if (endpoint.id === 'ws_quotes') {
+    const submit = $('apiForm').querySelector('button[type="submit"]');
+    const id = $('apiForm').elements.subscribe_id?.value.trim() || state.quoteSubscribeId;
+    if (submit) {
+      submit.disabled = state.apiDebugBusy || !id;
+      submit.title = id ? '' : '请先订阅单股或全推行情，或填写已有的订阅 ID';
+    }
+  }
   let request = currentApiRequest(endpoint);
   updateApiOrderConfirmation(endpoint, $('apiForm'), request);
   request = currentApiRequest(endpoint);
@@ -8168,8 +8047,8 @@ function updateSdkConfirmation(endpoint, form, request) {
 }
 
 function apiTestValidation(endpoint, request) {
-  if (request.body?.orders_json_error || request.body?.cancels_json_error || request.body?.user_param_json_error) {
-    return request.body.orders_json_error || request.body.cancels_json_error || request.body.user_param_json_error;
+  if (request.body?.orders_json_error || request.body?.cancels_json_error) {
+    return request.body.orders_json_error || request.body.cancels_json_error;
   }
   const orderConfirmation = apiOrderConfirmationFromBody(endpoint, request.body);
   if (orderConfirmation && request.body?.confirm_text?.trim() !== orderConfirmation) return `操作确认不匹配，请输入：${orderConfirmation}`;
@@ -8416,7 +8295,7 @@ async function sendApiDebugRequest(event) {
   }
   if (request.method === 'WS') {
     if (request.endpointId === 'ws_quotes') {
-      const subscribeId = String(($('apiForm').elements.subscribe_id || {}).value || state.quoteSubscribeId || '').trim();
+      const subscribeId = $('apiForm').elements.subscribe_id?.value.trim() || state.quoteSubscribeId;
       if (!subscribeId) {
         $('apiResponseBox').textContent = JSON.stringify({
           ok: false,
@@ -8424,7 +8303,14 @@ async function sendApiDebugRequest(event) {
         }, null, 2);
         return;
       }
-      state.quoteSubscribeId = subscribeId;
+      if (state.quoteLiveActive && state.quoteSubscribeId === subscribeId) {
+        $('apiResponseBox').textContent = state.quoteConnectionText;
+        return;
+      }
+      if (state.quoteSubscribeId && state.quoteSubscribeId !== subscribeId) {
+        await stopQuoteLive();
+        if (requestSeq !== state.apiDebugRequestSeq || state.currentView !== 'api') return;
+      }
       connectQuoteWebSocket(subscribeId);
       return;
     }
@@ -8447,12 +8333,6 @@ async function sendApiDebugRequest(event) {
     beginDownloadProgress(request.body.job_id, request.body, endpoint);
     $('apiRequestPreview').textContent = JSON.stringify(request, null, 2);
     $('apiResponseBox').textContent = `请求中...\n已开始监听下载进度 job_id=${request.body.job_id}\n前端调试超时 ${Math.round(timeoutMs / 1000)} 秒`;
-  } else if (isExportEndpoint(endpoint)) {
-    request.body = request.body || {};
-    request.body.job_id = request.body.job_id || newDownloadJobId(endpoint.id);
-    beginExportProgress(request.body.job_id, request.body, endpoint);
-    $('apiRequestPreview').textContent = JSON.stringify(request, null, 2);
-    $('apiResponseBox').textContent = `导出中...\n任务 ID=${request.body.job_id}\n结果会写入 QMT 侧 result_path 指定目录。\n前端调试超时 ${Math.round(timeoutMs / 1000)} 秒`;
   } else {
     $('apiResponseBox').textContent = `请求中...\n前端调试超时 ${Math.round(timeoutMs / 1000)} 秒`;
   }
@@ -8488,8 +8368,6 @@ async function sendApiDebugRequest(event) {
     handleApiDebugPayload(payload, request);
     if (isDownloadEndpoint(endpoint)) {
       finishDownloadRequest(payload);
-    } else if (isExportEndpoint(endpoint)) {
-      finishExportProgress(payload, payload && payload.ok === false ? new Error(payload.error || '导出失败') : null);
     }
   } catch (error) {
     const aborted = error && error.name === 'AbortError';
@@ -8502,8 +8380,6 @@ async function sendApiDebugRequest(event) {
     $('apiResponseBox').textContent = apiDebugOutput({ ok: false, error: message }, request, startedAt, { aborted });
     if (isDownloadEndpoint(endpoint)) {
       finishDownloadRequest(null, error);
-    } else if (isExportEndpoint(endpoint)) {
-      finishExportProgress(null, error);
     }
   } finally {
     window.clearTimeout(timeoutId);
@@ -8526,7 +8402,7 @@ function handleApiDebugPayload(payload, request = null) {
       renderQuoteLiveTable();
       const field = $('apiForm').elements.subscribe_id;
       if (field) field.value = subscribeId;
-      $('apiResponseBox').textContent = `${JSON.stringify(payload, null, 2)}\n\n已获取订阅 ID。网页端不会自动连接全推行情，请点击“连接推送”后再查看实时行情。`;
+      $('apiResponseBox').textContent = `${JSON.stringify(payload, null, 2)}\n\n已获取订阅 ID。请点击“连接推送”查看实时行情。`;
     }
   }
   if (endpoint.id === 'quote_latest') {
@@ -8582,6 +8458,11 @@ function stopQuoteLive(options = {}) {
   state.quoteSocketMessageCount = 0;
   state.quoteSubscribeId = '';
   state.quoteLiveActive = false;
+  if (state.apiEndpointId === 'ws_quotes') {
+    const field = $('apiForm').elements.subscribe_id;
+    if (field && field.value.trim() === subscribeId) field.value = '';
+    updateApiRequestPreview();
+  }
   state.quoteConnectionText = '未订阅';
   renderQuoteLiveTable();
   if (!shouldUnsubscribe) return;
@@ -8753,7 +8634,7 @@ function connectApiWebSocket(request) {
 function handleQuoteEvent(event, options = {}) {
   if (!state.quoteLiveActive && !options.force) return;
   if (state.quoteSubscribeId && String(event.subscribe_id || '') !== String(state.quoteSubscribeId)) return;
-  if (event.latency && event.seq && Number(event.seq) <= state.quoteSeq) return;
+  if (event.seq && Number(event.seq) <= state.quoteSeq && (event.latency || !options.force)) return;
   if (event.latency && state.quoteLatencyPaused) {
     if (!state.quoteLatencyPending || Number(event.seq || 0) >= Number(state.quoteLatencyPending.seq || 0)) {
       state.quoteLatencyPending = event;
@@ -8782,8 +8663,9 @@ function handleQuoteEvent(event, options = {}) {
   const data = event.data || {};
   if (data && typeof data === 'object' && !Array.isArray(data)) {
     Object.entries(data).slice(0, QUOTE_EVENT_PROCESS_LIMIT).forEach(([code, value]) => {
-      if (value && typeof value === 'object' && !Array.isArray(value)) {
-        upsertQuoteRow(code, value, event);
+      const quote = Array.isArray(value) ? value[value.length - 1] : value;
+      if (quote && typeof quote === 'object' && !Array.isArray(quote)) {
+        upsertQuoteRow(code, quote, event);
       }
     });
     if (!Object.keys(data).length) {
@@ -8991,6 +8873,7 @@ function setView(view, monitorAuthorized = false) {
   const titleMap = {
     overview: '首页',
     trade: '交易下单',
+    algorithms: '算法交易',
     orders: '委托查询',
     status: '运行状态',
     monitor: '交易监控',
@@ -9043,7 +8926,7 @@ function setView(view, monitorAuthorized = false) {
 function syncHomeToolbar() {
   const home = state.currentView === 'overview';
   const toolbar = document.querySelector('.toolbar');
-  const toolbarHidden = ['bindings', 'tests', 'docs', 'monitor'].includes(state.currentView);
+  const toolbarHidden = ['bindings', 'tests', 'docs', 'monitor', 'algorithms'].includes(state.currentView);
   if (toolbar) toolbar.style.display = toolbarHidden ? 'none' : '';
   const bridgeField = $('bridgeField');
   if (bridgeField) bridgeField.style.display = 'none';
@@ -10467,8 +10350,6 @@ function fillBindingWebhookSettings(settings = {}) {
   panel.dataset.urlConfigured = settings.url_configured ? 'true' : 'false';
   panel.dataset.secretConfigured = settings.secret_configured ? 'true' : 'false';
   panel.dataset.clear = 'false';
-  $('bindingWebhookSaveStatus').textContent = '';
-  $('bindingWebhookSaveBtn').classList.toggle('hidden', !$('bindingForm').dataset.accountKey);
   $('bindingWebhookEnabled').checked = !!settings.enabled;
   $('bindingWebhookProvider').value = settings.provider || 'wecom';
   $('bindingWebhookUrl').value = '';
@@ -10518,37 +10399,6 @@ function readBindingWebhookSettings() {
   }
   return { enabled, provider, ...(url ? { url } : {}), ...(secret ? { secret } : {}),
     clear_secret: $('bindingWebhookClearSecret').checked };
-}
-
-async function saveBindingWebhookSettings() {
-  const form = $('bindingForm');
-  const accountKey = form.dataset.accountKey;
-  const settings = readBindingWebhookSettings();
-  if (!settings || !accountKey) return;
-  const config = findAccountConfigByKey(accountKey);
-  if (!config || form.account_id.value.trim() !== config.account_id
-      || normalizeAccountType(form.account_type.value) !== config.account_type) {
-    setBindingNotice('账号身份已修改，请使用底部按钮保存完整绑定。', 'warn', { autoHide: false });
-    return;
-  }
-  const button = $('bindingWebhookSaveBtn');
-  button.disabled = true;
-  $('bindingWebhookSaveStatus').textContent = '正在保存...';
-  try {
-    const result = await api('/api/account-config/webhook', { method: 'POST', body: JSON.stringify({
-      account_key: accountKey, notification_webhook: settings,
-    }) });
-    if (!result.account?.notification_webhook) throw new Error('后端未保存推送配置，请重启 Web 服务后重试。');
-    state.accountConfigs[accountKey] = result.account;
-    if (form.dataset.accountKey === accountKey) {
-      fillBindingWebhookSettings(result.account.notification_webhook);
-      $('bindingWebhookSaveStatus').textContent = '已保存，立即生效。';
-    }
-  } catch (error) {
-    if (form.dataset.accountKey === accountKey) $('bindingWebhookSaveStatus').textContent = `保存失败：${error.message}`;
-  } finally {
-    button.disabled = false;
-  }
 }
 
 function setBindingQmtProxyOpen(open) {
@@ -11051,17 +10901,6 @@ function openBindingDialog(options = {}) {
   renderBindingPythonRuntimeStatus();
   scheduleBindingPythonRuntimeCheck(0);
   if (state.bindingPythonRuntimeJobId) pollBindingPythonRuntimeJob(state.bindingPythonRuntimeJobId);
-  form.dataset.displayOnlyEligible = config && accountKey ? 'true' : 'false';
-  const markBindingChange = event => {
-    if (event.target !== form.display_name) form.dataset.displayOnlyEligible = 'false';
-  };
-  form.oninput = markBindingChange;
-  form.onchange = markBindingChange;
-  form.onclick = event => {
-    if (event.target.closest('#bindingWebhookClearBtn, #bindingQmtProxyClearPassword, #bindingQmtPasswordClear')) {
-      form.dataset.displayOnlyEligible = 'false';
-    }
-  };
   window.setTimeout(() => form.account_id && form.account_id.focus(), 0);
 }
 
@@ -11875,26 +11714,6 @@ async function downloadBindingPythonRuntime() {
 async function submitBindingForm(event) {
   event.preventDefault();
   if (state.bindingQmtProcessResolver || state.bindingSaveBusy) return;
-  const displayForm = event.currentTarget;
-  if (displayForm.dataset.displayOnlyEligible === 'true' && displayForm.dataset.accountKey
-      && displayForm.display_name.value.trim() && displayForm.display_name.validity.valid) {
-    setBindingSaveBusy(true, '正在保存名称…');
-    try {
-      const data = await api('/api/account-config/display', {method:'POST', body:JSON.stringify({
-        account_key:displayForm.dataset.accountKey, display_name:displayForm.display_name.value.trim(),
-      })});
-      state.accountConfigs = data.account_configs || state.accountConfigs;
-      state.accountPairs = data.account_pairs || state.accountPairs;
-      saveAccountConfigCache(data);
-      renderAccountSelect(); renderAccountPairs(); renderCachedBindingStatuses();
-      closeBindingDialog();
-      setBindingNotice('账号名称已保存，无需重新绑定或重启 QMT。', 'success');
-    } catch (error) {
-      setBindingNotice(`保存失败：${error.message}`, 'error', {autoHide:false});
-    } finally { setBindingSaveBusy(false); }
-    return;
-  }
-  inheritSharedQmtLogin();
   event.currentTarget.dataset.validationAttempted = 'true';
   if (!validateBindingFields()) return;
   const notificationWebhook = readBindingWebhookSettings();
@@ -12010,7 +11829,7 @@ async function submitBindingForm(event) {
   let confirmation = true;
   setBindingSaveBusy(true, '正在检测 QMT...');
   try {
-    if (enabled && processTargets.length) {
+    if ((enabled || form.dataset.accountKey) && processTargets.length) {
       confirmation = await ensureBindingQmtStopped(processTargets, { failOnError: true, deferStop: true });
     }
   } catch (error) {
@@ -12996,6 +12815,8 @@ async function loadConfig() {
 async function startAuthenticatedApp() {
   if (state.appStarted) return;
   state.appStarted = true;
+  document.dispatchEvent(new Event('cfquant:authenticated'));
+  if (state.currentView === 'settings' && state.settingsTab === 'boot-start') syncBootStart();
   if (state.currentView === 'settings' && state.settingsTab === 'api-key') {
     refreshAccessKeys().then(() => refreshAccessAudit(true)).catch(error => accessKeyMessage(error.message));
   }
@@ -16286,6 +16107,38 @@ function openOnboardingGuide(options = {}) {
   showOnboardingModal(options);
 }
 
+async function syncBootStart(enabled) {
+  const toggle = $('bootStartEnabled');
+  const refresh = $('refreshBootStartBtn');
+  const remove = $('removeBootStartBtn');
+  const status = $('bootStartStatus');
+  if (refresh.disabled) return;
+  const writing = typeof enabled === 'boolean';
+  if (writing) {
+    toggle.checked = toggle.dataset.enabled === 'true';
+    const message = enabled
+      ? '确认以当前管理员账户创建 Windows 开机任务？请确保只有受信任的用户能修改程序和 Python 安装目录。'
+      : '确认移除开机任务？当前运行的 CFQuant 不会停止。';
+    if (!window.confirm(message)) return;
+  }
+  toggle.disabled = refresh.disabled = remove.disabled = true;
+  status.textContent = writing ? '正在更新开机任务…' : '正在读取任务状态…';
+  try {
+    const result = await api('/api/boot-start', writing
+      ? { method: 'POST', body: JSON.stringify({ enabled }) } : { cache: 'no-store' });
+    toggle.checked = result.enabled === true;
+    toggle.dataset.enabled = String(toggle.checked);
+    toggle.disabled = !result.can_manage;
+    remove.hidden = !(result.can_manage && result.registered && !result.enabled);
+    remove.disabled = false;
+    status.textContent = result.message;
+  } catch (error) {
+    status.textContent = `${error.message} 请刷新核对任务状态。`;
+  } finally {
+    refresh.disabled = false;
+  }
+}
+
 function setSettingsTab(name, shouldPersist = true) {
   clearAccessKeySecret();
   // Preserve saved navigation from versions with separate transport / QMT log pages.
@@ -16315,6 +16168,7 @@ function setSettingsTab(name, shouldPersist = true) {
     refreshAccessKeys().then(() => refreshAccessAudit(true)).catch(error => accessKeyMessage(error.message));
   }
   if (name === 'tcp-listener' && state.appStarted) refreshTcpListener();
+  if (name === 'boot-start' && state.appStarted) syncBootStart();
 }
 
 function openTutorialReader(opener) {
@@ -16442,6 +16296,9 @@ function wireViewShortcuts() {
 }
 
 function wireSettingsNavigation() {
+  $('refreshBootStartBtn').addEventListener('click', () => syncBootStart());
+  $('bootStartEnabled').addEventListener('change', event => syncBootStart(event.target.checked));
+  $('removeBootStartBtn').addEventListener('click', () => syncBootStart(false));
   document.querySelectorAll('.settings-menu-item').forEach((item) => {
     item.addEventListener('click', () => setSettingsTab(item.dataset.settingsTab));
   });
@@ -16695,7 +16552,6 @@ async function boot() {
   if (bridgeForm) bridgeForm.addEventListener('submit', submitBridgeForm);
   $('bindingForm').addEventListener('submit', submitBindingForm);
   $('bindingWebhookEnabled').addEventListener('change', syncBindingWebhookSettings);
-  $('bindingWebhookSaveBtn').addEventListener('click', saveBindingWebhookSettings);
   $('bindingWebhookProvider').addEventListener('change', syncBindingWebhookSettings);
   $('bindingQmtProxyToggle')?.addEventListener('click', () => {
     setBindingQmtProxyOpen($('bindingQmtProxyToggle').getAttribute('aria-expanded') !== 'true');

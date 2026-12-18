@@ -34,6 +34,121 @@ def at(day, clock="09:00:00"):
     return time.strptime(day + " " + clock, "%Y-%m-%d %H:%M:%S")
 
 
+@pytest.fixture
+def login_health(scheduler, monkeypatch):
+    web, config, calls = scheduler
+    row = config._data["account_configs"]["test"]
+    row["qmt_auto_login"]["auto_fill_credentials"] = True
+    web._qmt_auto_login_update_session(row, dict(pid=123, login_state="logged_in", login_succeeded=True))
+    monkeypatch.setattr(web, "QMT_PYTHON_RUNTIME_JOBS", {})
+    monkeypatch.setattr(web, "_qmt_auto_login_paths", lambda directory: {"bin_dir": directory})
+    monkeypatch.setattr(web, "_qmt_auto_login_processes", lambda *args, **kwargs: [{"pid": 123}])
+    recovery = web.QMT_STRATEGY_RECOVERY
+    monkeypatch.setattr(recovery.manager, "jobs", {"job": dict(root=row["qmt_dir"], enabled=True, generation="one")})
+    monkeypatch.setattr(recovery, "states", {"job": dict(pid=123, generation="one")})
+    record = dict(account_id="synthetic", account_type=2, status=1)
+    monkeypatch.setattr(web, "account_request", lambda *args, **kwargs: {"result": [record]})
+    clock = [0]
+    job = web.QmtAutoLoginRestartScheduler(clock=lambda: clock[0])
+
+    def tick(seconds, wall="10:00:00"):
+        clock[0] = seconds
+        return job.run_pending(at("2026-10-19", wall))
+
+    return web, row, calls, record, tick
+
+
+def test_login_health_confirmation_interval_and_retry(login_health):
+    web, row, calls, record, tick = login_health
+    for seconds in (0, 1, 19, 20, 39):
+        assert not tick(seconds)
+    assert tick(40)
+    for seconds in range(60, 160, 20):
+        assert not tick(seconds)
+    assert tick(160)
+    assert calls == [("test", "login_health:account_unavailable")] * 2
+
+
+@pytest.mark.parametrize("status", [0, 2, 4, 5, 6, 8, 9, None, False])
+def test_login_health_transient_or_indeterminate_resets_count(login_health, status):
+    web, row, calls, record, tick = login_health
+    tick(0)
+    tick(20)
+    record["status"] = status
+    tick(40)
+    record["status"] = 3
+    tick(60)
+    tick(80)
+    assert not calls
+    assert tick(100)
+
+
+def test_login_health_illegal_ip_resets_and_blocks_schedule(login_health):
+    web, row, calls, record, tick = login_health
+    tick(0)
+    tick(20)
+    status = web.QMT_STRATEGY_RECOVERY.states["job"]
+    status["incident"] = {"dismissed": True, "handled": False}
+    for seconds in (40, 60, 80):
+        assert not tick(seconds)
+    assert not tick(100, "09:00:00")
+    status["incident"]["handled"] = True
+    assert not tick(120)
+    assert not tick(140)
+    assert tick(160)
+    assert tick(180, "09:04:00")
+    assert calls[-1] == ("test", "scheduled:09:00")
+
+
+def test_login_health_busy_recovery_and_breaks(login_health):
+    web, row, calls, record, tick = login_health
+    with web.QMT_STRATEGY_RECOVERY.run_lock:
+        for seconds in (0, 20, 40):
+            assert not tick(seconds)
+    assert not tick(60, "11:30:00")
+    assert not tick(80, "13:00:00")
+    assert not tick(100, "13:00:20")
+    assert not tick(120, "15:00:00")
+    assert not calls
+
+
+@pytest.mark.parametrize("state", ["challenge", "credential_error", "manual_login_required", "logging_in", "client_login"])
+def test_login_health_does_not_interrupt_manual_or_active_login(login_health, state):
+    web, row, calls, record, tick = login_health
+    web._qmt_auto_login_update_session(row, {"login_state": state})
+    for seconds in (0, 20, 40, 60):
+        assert not tick(seconds)
+    assert not calls
+
+
+def test_login_health_live_confirmation_supersedes_old_timeout(login_health, monkeypatch):
+    web, row, calls, record, tick = login_health
+    web._qmt_auto_login_update_session(row, dict(login_state="timeout", login_succeeded=False))
+    record["status"] = 0
+    assert not tick(0)
+    assert web._qmt_auto_login_saved_session(row)["login_succeeded"]
+    monkeypatch.setattr(web, "account_request", lambda *args, **kwargs: {"result": []})
+    for seconds in (20, 40, 60):
+        assert not tick(seconds)
+    assert not calls
+
+
+def test_login_health_timeout_alone_is_not_logout(login_health, monkeypatch):
+    web, row, calls, record, tick = login_health
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(web, "account_request", timeout)
+    for seconds in (0, 20, 40):
+        assert not tick(seconds)
+    web._qmt_auto_login_update_session(row, dict(login_state="network_error", login_succeeded=False))
+    tick(60)
+    tick(80)
+    assert tick(100)
+    assert calls == [("test", "login_health:login_failed")]
+
+
 def test_weekend_and_holiday_skip_then_first_session_runs(scheduler):
     web, _, calls = scheduler
     job = web.QmtAutoLoginRestartScheduler()

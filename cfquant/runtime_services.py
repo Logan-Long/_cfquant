@@ -29,6 +29,7 @@ from cfquant.diagnostics import latency_report, SCHEMA as QUOTE_LATENCY_SCHEMA
 from cfquant.stock_connect import connect_account_type, normalize_connect_code, validate_connect_order, validate_connect_market
 from cfquant.qmt_binding_settings import normalize_qmt_runtime_settings, qmt_runtime_identity
 from cfquant.transport_config import load_transport_config, saved_transport_mode, TransportConfigMigrationError
+from cfquant.local_connection import DESKTOP_HEADER, DESKTOP_GET_PATHS, DESKTOP_POST_PATHS, desktop_proof
 from cfquant.qmt_proxy import (
     QmtProxyCredentialStore,
     normalize_qmt_proxy_settings,
@@ -566,6 +567,9 @@ QMT_AUTO_LOGIN_RESTART_ARG = os.environ.get("CFQUANT_QMT_AUTO_LOGIN_RESTART_ARG"
 ACCOUNT_CACHE_REFRESH_SECONDS = max(1.0, float(os.environ.get("CFQUANT_WEB_ACCOUNT_CACHE_INTERVAL", "5")))
 ACCOUNT_CACHE_IDLE_SECONDS = max(1.0, float(os.environ.get("CFQUANT_WEB_ACCOUNT_CACHE_IDLE_SECONDS", "90")))
 ACCOUNT_CACHE_EVENT_REFRESH_SECONDS = 2.0
+# QMT opens its receive and send endpoints independently during startup. Probe
+# quickly at first, then back off to avoid polling a bridge that stays offline.
+ACCOUNT_CACHE_QMT_RETRY_DELAYS = (2.0, 5.0, 15.0, 30.0, 60.0)
 ACCOUNT_QUERY_TIMEOUT_SECONDS = float(os.environ.get("CFQUANT_WEB_ACCOUNT_QUERY_TIMEOUT", "30"))
 ACCOUNT_CACHE_BACKGROUND_TIMEOUT_SECONDS = max(
     0.5,
@@ -4788,7 +4792,7 @@ class GlobalTxClient(object):
             except CfquantTimeout as e:
                 # A subscription acknowledgement can wait behind quote traffic.
                 # Do not freeze the trading channel because a renewal was late.
-                if mark_offline_on_timeout and action not in ("xttrader.subscribe", "cfquant.account_subscription_status"):
+                if mark_offline_on_timeout and not action.startswith('xtdata.download_') and action not in ("xttrader.subscribe", "cfquant.account_subscription_status"):
                     self._mark_failed(cooldown_key, e)
                 raise
             except Exception as e:
@@ -7353,6 +7357,7 @@ class QuoteSubscriptionStore(object):
         self._history_error = ""
         self._seq = 0
         self._callback_registered = False
+        self._pending_single = {}
         self._whole_subscribe_id = None
         self._whole_subscribed_at = 0
         self._idle_release_timer = None
@@ -7362,7 +7367,20 @@ class QuoteSubscriptionStore(object):
         with self._lock:
             if self._callback_registered:
                 return
+            if not self.diagnostic:
+                CLIENTS.add_callback("quote", self._on_single_quote)
             self._callback_registered = True
+
+    def _on_single_quote(self, message):
+        event = message.get("event")
+        with self._lock:
+            if event in self._pending_single:
+                self._pending_single[event] = message
+                return
+            row = self._subscriptions.get(str(message.get("subscription_id") or message.get("subscribe_id")))
+            if not row or row.get("kind") != "quote" or row.get("callback_event") != event:
+                return
+        self._on_quote(message)
 
     def close(self):
         with self._lock:
@@ -7371,6 +7389,8 @@ class QuoteSubscriptionStore(object):
             self._pending_diagnostics.clear()
             diagnostic_ids = list(self._subscriptions)
             if self._callback_registered:
+                if not self.diagnostic:
+                    CLIENTS.remove_callback("quote", self._on_single_quote)
                 self._callback_registered = False
         for subscribe_id in diagnostic_ids:
             try:
@@ -7527,7 +7547,9 @@ class QuoteSubscriptionStore(object):
 
     def _remove_subscription_locked(self, subscribe_id):
         subscribe_id = str(subscribe_id or "")
-        self._subscriptions.pop(subscribe_id, None)
+        row = self._subscriptions.pop(subscribe_id, None)
+        if row and row.get("kind") == "quote":
+            self._clear_events_locked(subscribe_id)
         if str(subscribe_id) == str(self._whole_subscribe_id):
             self._whole_subscribe_id = None
             self._whole_subscribed_at = 0
@@ -8402,8 +8424,13 @@ def install_python_sdk(executable):
     """Install this release in the user's environment before saving its path."""
     if not os.path.isfile(os.path.join(BASE_DIR, "pyproject.toml")):
         raise RuntimeError("当前程序缺少 SDK 安装源，无法安装 CFQuant SDK")
+    requirements = _editable_install.run_requirements_install(
+        BASE_DIR, python_exe=executable, timeout=SOURCE_EDITABLE_INSTALL_TIMEOUT_SECONDS)
+    if not requirements["ok"]:
+        raise RuntimeError("CFQuant SDK 依赖检查或安装失败：%s" % requirements["message"])
     result = _editable_install._run_pip_command(
-        _editable_install.source_install_args(BASE_DIR, python_exe=executable),
+        _editable_install.source_install_args(BASE_DIR, python_exe=executable,
+                                               no_deps=os.path.isfile(os.path.join(BASE_DIR, "requirements.txt"))),
         BASE_DIR,
         timeout=SOURCE_EDITABLE_INSTALL_TIMEOUT_SECONDS,
     )
@@ -9025,8 +9052,21 @@ class CfquantUpdater(object):
         temp_new = ""
         backup = None
         installed = False
+        moved_backup = ""
+        timings = result["timings_ms"] = {}
+        started = time.monotonic()
+        stage = "resolve"
+
+        def begin_stage(name, message):
+            nonlocal stage, started
+            now = time.monotonic()
+            timings[stage] = round((now - started) * 1000, 1)
+            stage, started = name, now
+            _report_update_progress(phase="deploy", message=message, completed_files=None, total_files=None)
+
         try:
-            with self._lock:
+            self._lock.acquire()
+            try:
                 target = self._target_paths(configured_dir)
                 target["bridge_id"] = bridge_id
                 target["qmt_role"] = str(qmt_role or "normal")
@@ -9057,6 +9097,7 @@ class CfquantUpdater(object):
                 current = target["current_core"]
                 if os.path.isfile(current):
                     raise RuntimeError("目标路径已存在但不是目录: %s" % current)
+                begin_stage("compare", "正在比对 QMT 核心文件")
                 if self._core_content_equal(source_core, current):
                     result.update({
                         "skipped": True,
@@ -9070,17 +9111,30 @@ class CfquantUpdater(object):
 
                 os.makedirs(target["updates_dir"], exist_ok=True)
                 os.makedirs(target["backup_dir"], exist_ok=True)
-                if os.path.isdir(current):
-                    backup = self._backup_current_core(target, label="auto")
+                begin_stage("stage", "正在准备新版 QMT 核心")
                 temp_new = os.path.join(
                     target["updates_dir"],
-                    "new_core_%s_%s" % (self._timestamp(), str(qmt_role or "normal")),
+                    "new_core_%s" % uuid.uuid4().hex,
                 )
-                self._copy_core(source_core, temp_new)
+                self._copy_core(source_core, temp_new, report=True)
+                self._validate_core_dir(temp_new)
+                begin_stage("backup", "正在备份 QMT 旧核心")
                 if os.path.isdir(current):
-                    self._remove_tree(current)
+                    destination = os.path.join(target["backup_dir"], self._timestamp() + "_auto_" + uuid.uuid4().hex)
+                    try:
+                        os.replace(current, destination)
+                    except OSError:
+                        begin_stage("backup_copy", "正在复制备份 QMT 旧核心")
+                        backup = self._backup_current_core(target, label="auto_" + uuid.uuid4().hex)
+                        self._remove_tree(current)
+                    else:
+                        moved_backup = destination
+                begin_stage("switch", "正在切换 QMT 核心版本")
                 os.replace(temp_new, current)
                 installed = True
+                if moved_backup:
+                    os.utime(moved_backup, None)
+                    backup = self._backup_info(moved_backup)
                 meta = {
                     "source": "local_account_binding",
                     "reason": "保存账号配置时自动同步 cfquant 核心包",
@@ -9088,6 +9142,7 @@ class CfquantUpdater(object):
                     "qmt_role": str(qmt_role or "normal"),
                 }
                 self._write_install_meta(target, meta, source_core, backup)
+                begin_stage("prune", "正在清理 QMT 历史备份")
                 removed = self._prune_backups(target["backup_dir"])
                 result.update({
                     "updated": True,
@@ -9103,16 +9158,24 @@ class CfquantUpdater(object):
                     "message": "cfquant 核心包已自动同步到 %s" % current,
                 })
                 return result
-        except Exception as e:
-            try:
+            except Exception:
+                if moved_backup:
+                    if installed:
+                        os.replace(current, temp_new)
+                    os.replace(moved_backup, current)
+                elif backup:
+                    self._restore_backup_dir(backup, current)
+                elif installed:
+                    self._remove_tree(current)
                 if temp_new:
                     self._remove_tree(temp_new)
-                if backup:
-                    self._restore_backup_dir(backup, current)
-                elif installed and not backup and current:
-                    self._remove_tree(current)
-            except Exception as restore_error:
-                safe_print("cfquant auto deploy cleanup failed: %s" % restore_error)
+                raise
+            finally:
+                self._lock.release()
+                timings[stage] = round((time.monotonic() - started) * 1000, 1)
+                if getattr(_UPDATE_PROGRESS, "callback", None) is not None:
+                    safe_print("QMT core deploy role=%s timings_ms=%s" % (qmt_role, timings))
+        except Exception as e:
             result["error"] = str(e)
             result["qmt_restart_required"] = qmt_restart_not_required_info(
                 reason="QMT 核心包自动同步失败"
@@ -10237,11 +10300,22 @@ class CfquantUpdater(object):
         if any(name in entries for name in QMT_ENTRY_SCRIPT_NAMES):
             raise RuntimeError("源码核心目录包含入口脚本，已拒绝覆盖")
 
-    def _copy_core(self, source_core, target_core):
+    def _copy_core(self, source_core, target_core, report=False):
         self._remove_tree(target_core)
+        completed = 0
+
+        def copy_file(source, destination):
+            nonlocal completed
+            copied = shutil.copy2(source, destination)
+            completed += 1
+            _report_update_progress(phase="deploy", completed_files=completed, total_files=None,
+                                    message="正在准备 QMT 核心：%s" % os.path.basename(source))
+            return copied
+
         shutil.copytree(
             source_core,
             target_core,
+            copy_function=copy_file if report else shutil.copy2,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".mypy_cache"),
         )
 
@@ -10274,7 +10348,9 @@ class CfquantUpdater(object):
         target_files = walk_files(target_core)
         if source_files != target_files:
             return False
-        for rel_path in source_files:
+        for index, rel_path in enumerate(source_files):
+            _report_update_progress(phase="deploy", completed_files=index, total_files=len(source_files),
+                                    message="正在比对 QMT 核心：%s" % os.path.basename(rel_path))
             if not file_content_equal(
                 os.path.join(source_core, rel_path.replace("/", os.sep)),
                 os.path.join(target_core, rel_path.replace("/", os.sep)),
@@ -11438,7 +11514,7 @@ def qmt_binding_transaction(function):
         with QMT_AUTO_LOGIN_LOCK:
             body = body or {}
             restart_targets = []
-            if parse_config_bool(body.get("auto_close_qmt"), False) and parse_config_bool(body.get("enabled"), True):
+            if parse_config_bool(body.get("auto_close_qmt"), False):
                 restart_targets = [{"qmt_dir": item["qmt_dir"]}
                                    for item in qmt_process_snapshots_for_request(body=body)
                                    if item.get("running")]
@@ -12337,7 +12413,7 @@ def qmt_process_preflight(body=None, row=None):
     enabled = parse_config_bool(body.get("enabled"), True) if "enabled" in body else (
         account_config_is_enabled(row) if row else True
     )
-    if not enabled:
+    if not enabled and not parse_config_bool(body.get('auto_close_qmt'), False):
         return []
     snapshots = qmt_process_snapshots_for_request(body=body, row=row)
     running = [item for item in snapshots if item.get("running")]
@@ -13119,9 +13195,9 @@ def _qmt_component_login_worker(row, paths, pid, config_path):
             "already_logged_in": "QMT 已登录，等待已配置的策略连接",
             "password_required": "请在绑定设置中填写 QMT 登录账号和密码",
             "credential_error": "QMT 密码被拒绝，请修改绑定中保存的密码",
-            "network_error": "QMT 服务器连接失败，下个交易日仍会按计划重新启动登录",
+            "network_error": "QMT 服务器连接失败，交易时段将由登录巡检确认是否需要重启",
             "challenge": "QMT 需要验证码或其他人工验证",
-            "timeout": "QMT 登录超时，下个交易日仍会按计划重新启动登录",
+            "timeout": "QMT 登录超时，交易时段将由登录巡检确认是否需要重启",
             "startup_timeout": "QMT 登录界面未就绪，请检查客户端启动状态",
             "login_not_ready": "QMT 正在登录或登录按钮尚未就绪",
             "login_environment_unverified": "国信 iQuant 已打开，但无法确认实盘或仿真环境，请通过本绑定重新启动登录",
@@ -13565,9 +13641,45 @@ def qmt_auto_login_restart_for_account(row, request=None, reason="manual"):
     return result
 
 
+QMT_RETRYABLE_LOGIN_STATES = ("network_error", "timeout", "startup_timeout", "login_not_ready",
+                              "trading_account_pending")
+
+
+def _qmt_login_health(row, session):
+    account_id = str(row.get("account_id") or "").strip()
+    account_type = normalize_account_type(row.get("account_type"))
+    failed = session.get("login_state") in QMT_RETRYABLE_LOGIN_STATES and not session.get("login_succeeded")
+    if is_advanced_transport_mode(row.get("mode")) and row.get("qmt_role") != "trade":
+        return "login_failed" if failed else "unknown"
+    try:
+        reply = account_request(account_id, row.get("bridge_id"), None, "xttrader.query_account_status",
+                                {"account": {"account_id": account_id, "account_type": account_type}},
+                                account_type=account_type, account_key=row.get("account_key"),
+                                timeout=2.0, mark_offline_on_timeout=False)
+        records = reply.get("result") or []
+        if row.get("qmt_role") == "trade" and reply.get("channel") != "trade":
+            return "unknown"
+        matches = [item for item in records if isinstance(item, dict)
+                   and str(item.get("account_id") or "").strip() == account_id
+                   and item.get("account_type") is not None
+                   and normalize_account_type(item["account_type"]) == account_type]
+    except Exception:
+        return "login_failed" if failed else "unknown"
+    if len(matches) != 1:
+        return "login_failed" if failed and not records else "unknown"
+    status = matches[0].get("status")
+    if type(status) is int and status == 0:
+        return "healthy"
+    if type(status) is int and status in (1, 3, 7):
+        return "account_unavailable"
+    return "unknown"
+
+
 class QmtAutoLoginRestartScheduler:
-    def __init__(self, interval=20.0):
+    def __init__(self, interval=20.0, clock=time.monotonic):
         self.interval = float(interval or 20.0)
+        self.clock = clock
+        self.health_checks = {}
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.Lock()
@@ -13592,6 +13704,95 @@ class QmtAutoLoginRestartScheduler:
             except Exception as error:
                 safe_print("QMT 自动重启调度失败: %s" % error)
 
+    def _check_login(self, row, settings, directory):
+        checks = self.health_checks
+        session = _qmt_auto_login_saved_session(row)
+        pid = session.get("pid")
+        job = QMT_COMPONENT_JOBS.get(directory)
+        if (not settings["auto_fill_credentials"] or not pid or session.get("login_degraded")
+                or session.get("effective_auto_fill_credentials") is False
+                or session.get("login_state") not in ("logged_in", "already_logged_in") + QMT_RETRYABLE_LOGIN_STATES
+                or session.get("strategy_bootstrap_phase") == "error" or (job and job.is_alive())
+                or QMT_STRATEGY_RECOVERY.login_recovery_blocked(row["qmt_dir"], pid)):
+            checks.pop(directory, None)
+            return
+        now = self.clock()
+        state = checks.setdefault(directory, {})
+        identity = (pid, _qmt_auto_login_session_key(row), session.get("updated_at"))
+        if state.get("identity") != identity or now - state.get("checked", now) > 60:
+            state.update(identity=identity, failures=0)
+        if now < state.get("next_check", 0):
+            return
+        state.update(checked=now, next_check=now + 20)
+        health = _qmt_login_health(row, session)
+        if health in ("healthy", "unknown"):
+            state["failures"] = 0
+            if health == "healthy":
+                state.pop("retry_at", None)
+                if session.get("login_state") in QMT_RETRYABLE_LOGIN_STATES:
+                    with QMT_AUTO_LOGIN_LOCK:
+                        if _qmt_auto_login_saved_session(row) == session:
+                            _qmt_auto_login_update_session(row, dict(state="logged_in", login_state="logged_in",
+                                login_succeeded=True, error="", message="交易账号巡检已确认登录正常"))
+            return
+        state["failures"] = state.get("failures", 0) + 1
+        if state["failures"] < 3 or now < state.get("retry_at", 0):
+            return
+        recovery = QMT_STRATEGY_RECOVERY
+        if not recovery.run_lock.acquire(blocking=False):
+            state["failures"] = 0
+            return
+        try:
+            state["failures"] = 0
+            if recovery.login_recovery_blocked(row["qmt_dir"], pid):
+                return
+            with QMT_AUTO_LOGIN_LOCK:
+                current = qmt_terminal_binding(WEB_CONFIG.account_configs(), row["qmt_dir"])
+                job = QMT_COMPONENT_JOBS.get(directory)
+                if (current != row or _qmt_update_is_paused() or management_qmt_start_policy() is False
+                        or self._stop.is_set() or (job and job.is_alive())
+                        or _qmt_auto_login_saved_session(row) != session):
+                    return
+                with QMT_PYTHON_RUNTIME_JOBS_LOCK:
+                    if any(task.get("state") in ("queued", "running")
+                           and _qmt_component_job_key(task.get("qmt_dir") or "") == directory
+                           for task in QMT_PYTHON_RUNTIME_JOBS.values()):
+                        return
+                paths = _qmt_auto_login_paths(row["qmt_dir"])
+                processes = _qmt_auto_login_processes(paths["bin_dir"], strict=True)
+                if len(processes) != 1 or _qmt_auto_login_first_pid(processes) != pid:
+                    return
+                state["retry_at"] = now + 120
+                return qmt_auto_login_restart_for_account(row, settings, reason="login_health:" + health)
+        finally:
+            recovery.run_lock.release()
+
+    def _run_slot(self, row, settings, slot, fired_key):
+        recovery = QMT_STRATEGY_RECOVERY
+        if not recovery.run_lock.acquire(blocking=False):
+            return None
+        try:
+            session = _qmt_auto_login_saved_session(row)
+            if recovery.login_recovery_blocked(row["qmt_dir"], session.get("pid")):
+                return None
+            with QMT_AUTO_LOGIN_LOCK:
+                if _qmt_update_is_paused():
+                    return None
+                state = _qmt_auto_login_read_state_locked()
+                fired = state.setdefault("scheduled_runs", {})
+                if fired_key in fired:
+                    return None
+                fired[fired_key] = time.time()
+                cutoff = time.time() - 86400 * 7
+                state["scheduled_runs"] = {key: value for key, value in fired.items() if value >= cutoff}
+                _qmt_auto_login_write_state_locked(state)
+            try:
+                return qmt_auto_login_restart_for_account(row, settings, reason="scheduled:%s" % slot)
+            except Exception:
+                return {"error": "计划重启失败，请检查终端状态", "account_key": _qmt_auto_login_session_key(row)}
+        finally:
+            recovery.run_lock.release()
+
     def run_pending(self, now=None):
         if _qmt_update_is_paused():
             return []
@@ -13607,10 +13808,14 @@ class QmtAutoLoginRestartScheduler:
         from cfquant.trading_calendar import is_trading_day
         day = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
         if not is_trading_day(day):
+            self.health_checks.clear()
             return []
         configs = WEB_CONFIG.account_configs()
         results = []
+        minute = now.tm_hour * 60 + now.tm_min
+        monitor = 540 <= minute < 690 or 780 <= minute < 900
         with self._lock:
+            monitored = set()
             for row in _qmt_auto_login_configured_targets(configs):
                 if not isinstance(row, dict) or not account_config_is_enabled(row):
                     continue
@@ -13618,28 +13823,26 @@ class QmtAutoLoginRestartScheduler:
                 if not settings["enabled"] or not row.get("qmt_dir"):
                     continue
                 # Catch up a delayed poll or web restart for ten minutes, never midday.
-                minute = now.tm_hour * 60 + now.tm_min
+                directory = _qmt_component_job_key(row["qmt_dir"])
+                scheduled = False
                 slots = [slot for slot in settings["restart_times"]
                          if 0 <= minute - (int(slot[:2]) * 60 + int(slot[3:])) <= 10]
                 for slot in slots:
-                    directory = _qmt_component_job_key(row["qmt_dir"])
                     fired_key = "%s|%s|%s" % (directory, current_day, slot)
-                    with QMT_AUTO_LOGIN_LOCK:
-                        if _qmt_update_is_paused():
-                            return results
-                        state = _qmt_auto_login_read_state_locked()
-                        fired = state.setdefault("scheduled_runs", {})
-                        if fired_key in fired:
-                            continue
-                        fired[fired_key] = time.time()
-                        cutoff = time.time() - 86400 * 7
-                        state["scheduled_runs"] = {key: value for key, value in fired.items() if value >= cutoff}
-                        _qmt_auto_login_write_state_locked(state)
+                    result = self._run_slot(row, settings, slot, fired_key)
+                    if result is not None:
+                        scheduled = True
+                        results.append(result)
+                if monitor and not scheduled:
+                    monitored.add(directory)
                     try:
-                        result = qmt_auto_login_restart_for_account(row, settings, reason="scheduled:%s" % slot)
-                    except Exception:
-                        result = {"error": "计划重启失败，下个交易日将重新执行", "account_key": _qmt_auto_login_session_key(row)}
-                    results.append(result)
+                        result = self._check_login(row, settings, directory)
+                        if result:
+                            results.append(result)
+                    except Exception as error:
+                        self.health_checks.pop(directory, None)
+                        safe_print("QMT 登录巡检失败: %s" % error)
+            self.health_checks = {key: value for key, value in self.health_checks.items() if key in monitored}
         return results
 
 
@@ -13745,12 +13948,14 @@ class QmtProcessWatchdog(QmtAutoLoginRestartScheduler):
 QMT_PROCESS_WATCHDOG = QmtProcessWatchdog()
 
 
-def start_configured_qmt_on_web_startup():
-    """Start saved bindings whose automatic QMT startup setting is enabled."""
+def start_configured_qmt_on_center_startup(should_stop=None):
+    """Apply the center's QMT startup policy, including when pages are disabled."""
     configs = WEB_CONFIG.account_configs() if WEB_CONFIG is not None else {}
     results = []
     seen_dirs = set()
     for row in _qmt_auto_login_configured_targets(configs):
+        if should_stop and should_stop():
+            break
         if not isinstance(row, dict) or not account_config_is_enabled(row):
             continue
         settings = normalize_qmt_auto_login_settings(row.get("qmt_auto_login"))
@@ -13775,20 +13980,24 @@ def start_configured_qmt_on_web_startup():
                 "account_id": str(row.get("account_id") or ""),
                 "qmt_dir": qmt_dir,
                 "error": str(error),
-                "message": "Web 启动时自动启动 QMT 失败: %s" % error,
+                "message": "中心服务自动启动 QMT 失败: %s" % error,
             }
         results.append(result)
         if result.get("error"):
             safe_print(
-                "cfquant Web 启动 QMT 失败 account=%s qmt_dir=%s error=%s"
+                "cfquant 中心服务启动 QMT 失败 account=%s qmt_dir=%s error=%s"
                 % (result.get("account_id") or "-", qmt_dir or "-", result.get("error"))
             )
         else:
             safe_print(
-                "cfquant Web 启动 QMT account=%s qmt_dir=%s started=%s"
+                "cfquant 中心服务启动 QMT account=%s qmt_dir=%s started=%s"
                 % (result.get("account_id") or "-", qmt_dir or "-", bool(result.get("started")))
             )
     return results
+
+
+# Keep the original entry point for callers predating the center service.
+start_configured_qmt_on_web_startup = start_configured_qmt_on_center_startup
 
 
 def auto_deploy_qmt_core_for_all_accounts(source_dir=None, sync_entry_scripts=False):
@@ -13876,6 +14085,7 @@ def auto_deploy_qmt_core_for_all_accounts(source_dir=None, sync_entry_scripts=Fa
                 )
 
     results = []
+    core_results = {}
     for target in targets:
         if UPDATER is None:
             results.append({
@@ -13888,15 +14098,27 @@ def auto_deploy_qmt_core_for_all_accounts(source_dir=None, sync_entry_scripts=Fa
                 "message": "更新器未初始化，无法同步 cfquant 核心包",
             })
             continue
-        result = UPDATER.install_local_core_to_qmt_dir(
-            target["qmt_dir"],
-            bridge_id=target["bridge_id"],
-            qmt_role=target["qmt_role"],
-            account_keys=target["account_keys"],
-            source_dir=source_dir or BASE_DIR,
-        )
+        core_key = target["key"][0] if sync_entry_scripts else target["key"]
+        if core_key not in core_results:
+            result = UPDATER.install_local_core_to_qmt_dir(
+                target["qmt_dir"],
+                bridge_id=target["bridge_id"],
+                qmt_role=target["qmt_role"],
+                account_keys=target["account_keys"],
+                source_dir=source_dir or BASE_DIR,
+            )
+            core_results[core_key] = dict(result)
+        else:
+            result = dict(core_results[core_key], updated=False, skipped=True, core_reused=True,
+                          qmt_dir=target["qmt_dir"], configured_dir=target["qmt_dir"],
+                          bridge_id=target["bridge_id"], qmt_role=target["qmt_role"],
+                          account_keys=target["account_keys"])
         if sync_entry_scripts and target.get("entry_script"):
+            started = time.monotonic()
+            _report_update_progress(phase="deploy", message="正在同步入口：%s" % target["entry_script"],
+                                    completed_files=None, total_files=None)
             _deploy_qmt_entry_for_target(result, target, source_dir)
+            result["entry_ms"] = round((time.monotonic() - started) * 1000, 1)
         if target.get("market"):
             result["market"] = target["market"]
         results.append(result)
@@ -13907,8 +14129,15 @@ def auto_deploy_qmt_core_for_all_accounts(source_dir=None, sync_entry_scripts=Fa
     if sync_entry_scripts:
         _report_update_progress(phase="deploy", message="正在同步 QMT 身份配置与托管策略",
                                 completed_files=None, total_files=None)
+    started = time.monotonic()
     identity_results = sync_qmt_bridge_identities() if targets else []
-    strategy_results = refresh_bound_qmt_strategies(source_dir, force=True) if sync_entry_scripts else []
+    identity_ms = round((time.monotonic() - started) * 1000, 1)
+    started = time.monotonic()
+    strategy_results = refresh_bound_qmt_strategies(source_dir, force=False) if sync_entry_scripts else []
+    if sync_entry_scripts:
+        safe_print("QMT deploy directories=%d entries=%d entry_ms=%.1f identity_ms=%.1f strategy_ms=%.1f" % (
+            len(core_results), len(targets), sum(item.get("entry_ms", 0) for item in results),
+            identity_ms, (time.monotonic() - started) * 1000))
     strategy_errors = [item for item in strategy_results if item.get("error")]
     summary = _auto_deploy_qmt_core_result_summary(results)
     identity_errors = [
@@ -14450,7 +14679,7 @@ def probe_bridge_channel_status(
                 action,
                 {},
                 timeout=timeout,
-                mark_offline_on_timeout=True,
+                mark_offline_on_timeout=mode != 'socket',
                 ignore_cooldown=True,
                 mode=mode,
             )
@@ -14479,6 +14708,7 @@ def probe_bridge_channel_status(
         }
     except CfquantTimeout as e:
         return {
+            'probe_timeout': True,
             "online": False,
             "channel": channel,
             "error": str(e),
@@ -14489,6 +14719,7 @@ def probe_bridge_channel_status(
         status_elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
         if not _status_probe_can_fallback(status_error):
             return {
+                'probe_timeout': status_error.error_details.get('type') in ('CfquantTimeout', 'TimeoutError'),
                 "online": False,
                 "channel": channel,
                 "error": str(status_error),
@@ -14509,6 +14740,7 @@ def probe_bridge_channel_status(
             }
         except Exception as ping_error:
             return {
+                'probe_timeout': isinstance(ping_error, TimeoutError) or getattr(ping_error, 'error_details', {}).get('type') in ('CfquantTimeout', 'TimeoutError'),
                 "online": False,
                 "channel": channel,
                 "error": str(ping_error),
@@ -14539,6 +14771,20 @@ def _status_probe_can_fallback(error):
     return any(marker in text for marker in unsupported_markers)
 
 
+def notification_routes(configs):
+    routes = set()
+    for config in configs.values():
+        if not account_config_is_enabled(config):
+            continue
+        mode = 'socket' if normalize_transport_mode(config.get('mode') or 'ctypes') == 'socket' else 'ctypes'
+        bridge = normalize_bridge_id(config.get('bridge_id') or DEFAULT_BRIDGE_ID)
+        markets = account_config_market_bridge_ids(config)
+        routes.add((bridge, mode, 'normal'))
+        for target in markets or [bridge]:
+            routes.add((target, mode, 'trade'))
+    return routes
+
+
 class ChannelStatusMonitor(object):
     def __init__(self, interval=STATUS_CHECK_INTERVAL_SECONDS, timeout=STATUS_PROBE_TIMEOUT_SECONDS):
         self.interval = float(interval)
@@ -14550,6 +14796,48 @@ class ChannelStatusMonitor(object):
         self._stop_event = threading.Event()
         self._performance_sampler = PerformanceSampler(psutil)
         self._notification_online = {}
+        self._offline_since = {}
+        self._socket_timeouts = {}
+
+    def _confirm_socket_status(self, bridge, snapshot):
+        for name in ('normal', 'trade'):
+            row = snapshot.get(name) or {}
+            key = (bridge, 'socket', name)
+            if not row.get('probe_timeout') or not self._notification_online.get(key):
+                self._socket_timeouts.pop(key, None)
+                continue
+            try:
+                hub = PIPE_HUB.status()
+                center = hub.get('center') or (hub.get('status') or {}).get('center') or {}
+                progress = (center.get('socket_download_progress') or {}).get(row.get('channel')) or {}
+                age = time.monotonic() - float(progress.get('at', -float('inf')))
+                active = hub.get('running') and center.get('connected') and progress.get('bridge_id') == bridge and 0 <= age < 30
+            except (AttributeError, TypeError, ValueError, OSError):
+                active = False
+            failures = 0 if active else self._socket_timeouts.get(key, 0) + 1
+            self._socket_timeouts[key] = failures
+            row.update(online=failures < 3, consecutive_probe_timeouts=failures,
+                       probe_state='download_active' if active else 'retrying' if failures < 3 else 'offline')
+            if active:
+                row['download_progress_age_seconds'] = round(age, 2)
+
+    def _observe_channel(self, key, online, expected=True):
+        bridge, mode, channel = key
+        previous = self._notification_online.get(key)
+        now = time.monotonic()
+        if online:
+            since = self._offline_since.pop(key, None)
+            if since is not None:
+                _record_monitor_notification('record_status', bridge, channel, False, True, mode, now - since)
+            self._notification_online[key] = True
+        elif previous is not False:
+            since = self._offline_since.setdefault(key, now)
+            if previous is True:
+                _record_monitor_notification('record_status', bridge, channel, True, False, mode)
+                self._notification_online[key] = False
+            elif expected and _record_monitor_notification('record_status', bridge, channel, False, False, mode,
+                                              now - since, startup=True):
+                self._notification_online[key] = False
 
     def start(self):
         if self._running:
@@ -14621,6 +14909,8 @@ class ChannelStatusMonitor(object):
                     TRADING_MONITOR.record_system_snapshot(
                         system_performance(system, TRADING_MONITOR.health()),
                         online=bool(system.get('running') and center.get('connected')), interval=self.interval)
+                routes = notification_routes(enabled_account_configs())
+                observed_routes = set()
                 for bridge_id in current_bridges():
                     snapshots = {}
                     for mode in ("ctypes", "socket"):
@@ -14632,6 +14922,7 @@ class ChannelStatusMonitor(object):
                                 snapshot = ctypes_bridge_status(bridge_id)
                             else:
                                 snapshot = probe_bridge_status(bridge_id=bridge_id, timeout=self.timeout, mode="socket")
+                                self._confirm_socket_status(bridge_id, snapshot)
                             snapshot["bridge_id"] = bridge_id
                             snapshot["bridge_name"] = bridge_config(bridge_id)["name"]
                             snapshot["checked_at"] = time.time()
@@ -14684,16 +14975,13 @@ class ChannelStatusMonitor(object):
                             if not isinstance(channel, dict):
                                 continue
                             state_key = (bridge_id, mode, channel_key)
-                            online = bool(channel.get("online"))
-                            if state_key in self._notification_online:
-                                _record_monitor_notification(
-                                    "record_status", bridge_id, channel_key,
-                                    self._notification_online[state_key], online,
-                                    mode,
-                                )
-                            self._notification_online[state_key] = online
+                            observed_routes.add(state_key)
+                            self._observe_channel(state_key, bool(channel.get('online')), state_key in routes)
                     with self._lock:
                         self._snapshots[bridge_id] = snapshots
+                for mapping in (self._notification_online, self._offline_since, self._socket_timeouts):
+                    for stale in mapping.keys() - observed_routes:
+                        mapping.pop(stale, None)
             except Exception as e:
                 safe_print("channel status monitor probe failed: %s" % e)
                 _record_monitor_notification("record_system_error", "channel status monitor probe failed: %s" % e,
@@ -15788,6 +16076,8 @@ class AccountDataCache(object):
 
     def _store_result(self, bridge_id, channel, account_id, result, sections, account_type="STOCK", account_key=None, versions=None):
         now = time.time()
+        observed = time.monotonic()
+        alerts = []
         checked_at_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
         account_type = normalize_account_type(account_type)
         account_key = account_key or account_key_for(account_id, account_type, bridge_id)
@@ -15806,23 +16096,29 @@ class AccountDataCache(object):
                     stored.pop("data", None)
                     previous = self._refresh_failures.get(cache_key) or {}
                     failures = previous.get("consecutive_failures", 0) + 1
+                    since = previous.get('failed_since', observed)
+                    if not previous.get('alerted'):
+                        alerts.append((cache_key, failures, observed - since, False))
                     # Two short retries, then low-frequency probes while the
                     # account remains subscribed. Never launch overlapping RPCs.
                     if stored.get("error_code") == "QMT_BRIDGE_NOT_CONNECTED":
-                        # A missing named-pipe endpoint cannot recover within
-                        # the normal short retry window. Keep the page served
-                        # from cache and probe at most once per minute until
-                        # PipeHub reports the channel again.
-                        delay = max(60.0, self.interval)
+                        # Startup commonly reports a half-connected bridge for
+                        # one or two seconds. Retry quickly, then back off if
+                        # the bridge remains unavailable.
+                        retry_index = min(failures - 1, len(ACCOUNT_CACHE_QMT_RETRY_DELAYS) - 1)
+                        delay = ACCOUNT_CACHE_QMT_RETRY_DELAYS[retry_index]
                     else:
                         delay = (5.0, 15.0)[failures - 1] if failures <= 2 else max(60.0, self.interval)
                     self._refresh_failures[cache_key] = dict(
                         stored, consecutive_failures=failures,
+                        failed_since=since, alerted=previous.get('alerted', False),
                         retry_monotonic=time.monotonic() + delay,
                         next_retry_at=now + delay, retry_delay_seconds=delay,
                     )
                     continue
-                self._refresh_failures.pop(cache_key, None)
+                previous = self._refresh_failures.pop(cache_key, None)
+                if previous:
+                    alerts.append((cache_key, previous['consecutive_failures'], observed - previous['failed_since'], True))
                 # A callback received during the RPC must not be overwritten by its older snapshot.
                 if versions is not None and versions[section] != self._versions.get(cache_key, 0):
                     # Order/trade callbacks only invalidate their full lists;
@@ -15834,6 +16130,11 @@ class AccountDataCache(object):
                     continue
                 self._entries[cache_key] = stored
                 self._dirty.pop(cache_key, None)
+        for key, failures, duration, recovered in alerts:
+            if _record_monitor_notification('record_query', key, failures, duration, recovered) and not recovered:
+                with self._lock:
+                    if key in self._refresh_failures:
+                        self._refresh_failures[key]['alerted'] = True
 
     def _build_result(self, bridge_id, channel, account_id, sections, force=False, refresh_queued=False, account_type="STOCK", account_key=None):
         now = time.time()
@@ -15874,7 +16175,8 @@ class AccountDataCache(object):
                 ages.append(age)
                 row = dict(entry or {})
                 if failure:
-                    row.update({name: value for name, value in failure.items() if name != "retry_monotonic"})
+                    row.update({name: value for name, value in failure.items()
+                                if name not in ('retry_monotonic', 'failed_since', 'alerted')})
                     row["has_data"] = bool(entry and entry.get("ok"))
                     row["stale"] = row["has_data"]
                     row["refresh_ok"] = False
@@ -17383,7 +17685,7 @@ def public_service_health():
             "running_core_version": versions["running_core_version"],
             "installed_core_version": versions["installed_core_version"],
             "running_center_version": versions.get("running_center_version"),
-            "restart_required": restart}
+            "restart_required": restart, "desktop_local_auth": 1}
 
 
 def reload_verification_info(reason):
@@ -18382,6 +18684,21 @@ def get_market_data(body, ex=False):
 
 
 def subscribe_single_quote(body):
+    callback_event = "quote:" + new_id("web_single")
+    QUOTES.start()
+    with QUOTES._lock:
+        QUOTES._pending_single[callback_event] = None
+    try:
+        result = _subscribe_single_quote(body, callback_event)
+    finally:
+        with QUOTES._lock:
+            pending = QUOTES._pending_single.pop(callback_event)
+    if pending:
+        QUOTES._on_single_quote(pending)
+    return result
+
+
+def _subscribe_single_quote(body, callback_event):
     body = body or {}
     stock_code = str(body.get("stock_code") or "").strip()
     if not stock_code:
@@ -18391,8 +18708,8 @@ def subscribe_single_quote(body):
     account_key = str(body.get("account_key") or "").strip()
     timeout = request_timeout_value(body.get("timeout"), default=12.0)
     started = time.perf_counter()
-    QUOTES.start()
     params = {
+        "callback_event": callback_event,
         "stock_code": stock_code,
         "period": str(body.get("period") or "1d"),
         "start_time": str(body.get("start_time") or ""),
@@ -18443,6 +18760,7 @@ def subscribe_single_quote(body):
             "account_type": provider_account_type,
             "account_key": provider_account_key,
             "kind": "quote",
+            "callback_event": callback_event,
             "stock_code": stock_code,
             "period": str(body.get("period") or "1d"),
             "created_at": time.time(),
@@ -19310,6 +19628,35 @@ class CfquantWebHandler(BaseHTTPRequestHandler):
         except Exception:
             self._write_json({"ok": False, "code": "local_operation_failed", "error": "本地操作失败，请检查服务状态"}, status=400)
 
+    def _handle_boot_start(self, parsed):
+        from cfquant.boot_start import boot_start
+        host = self.headers.get('Host', '')
+        origin = self.headers.get('Origin', '')
+        if (not is_loopback_host(self.client_address[0]) or not is_loopback_host(extract_host_name(host))
+                or self.headers.get('Sec-Fetch-Site', 'none') not in ('none', 'same-origin')
+                or (origin and origin not in ('http://' + host, 'https://' + host))
+                or getattr(self, '_scoped_key', None) or parsed.query):
+            self._write_json(fail('仅允许从本机控制台管理开机任务。', 403), status=403)
+            return
+        try:
+            enabled = None
+            if self.command == 'POST':
+                if not (self._web_token_valid(parsed) or self._api_key_valid(parsed)):
+                    raise PermissionError('请先启用并登录 Web 账号，或使用主管理密钥。')
+                if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
+                    raise ValueError('请提交 JSON 数据。')
+                body = self._read_json_body()
+                if not isinstance(body, dict) or set(body) != {'enabled'} or not isinstance(body['enabled'], bool):
+                    raise ValueError('仅接受布尔字段 enabled。')
+                enabled = body['enabled']
+            self._write_json(ok(boot_start(BASE_DIR, STATE_DIR, RUNTIME_DIR, enabled)))
+        except PermissionError as error:
+            self._write_json(fail(error, 403), status=403)
+        except ValueError as error:
+            self._write_json(fail(error, 400), status=400)
+        except RuntimeError as error:
+            self._write_json(fail(error, 503), status=503)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if not self._request_allowed():
@@ -19382,6 +19729,9 @@ class CfquantWebHandler(BaseHTTPRequestHandler):
             return
         if not self._authorized(parsed):
             self._write_json(fail("invalid credentials", 401), status=401)
+            return
+        if parsed.path == '/api/boot-start':
+            self._handle_boot_start(parsed)
             return
         if parsed.path == "/api/monitor/runtime/cleanup":
             try:
@@ -19834,7 +20184,17 @@ class CfquantWebHandler(BaseHTTPRequestHandler):
         return bool(web_auth_token_info(self._provided_web_token(parsed)))
 
     def _has_access_token(self, parsed):
-        return self._web_token_valid(parsed) or self._api_key_valid(parsed) or self._management_key_valid(parsed)
+        return (self._web_token_valid(parsed) or self._api_key_valid(parsed)
+                or self._management_key_valid(parsed) or self._desktop_local_key_valid(parsed))
+
+    def _desktop_local_key_valid(self, parsed):
+        method = getattr(self, "command", "")
+        paths = DESKTOP_GET_PATHS if method == "GET" else DESKTOP_POST_PATHS if method == "POST" else ()
+        if (parsed.path not in paths or not is_loopback_host(self.client_address[0])
+                or self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site")):
+            return False
+        provided = self.headers.get(DESKTOP_HEADER) or ""
+        return bool(provided) and secrets.compare_digest(provided.encode("utf-8"), desktop_proof(internal_api_key()).encode("ascii"))
 
     def _management_key_valid(self, parsed):
         if parsed.path not in MANAGEMENT_API_PATHS:
@@ -19851,6 +20211,8 @@ class CfquantWebHandler(BaseHTTPRequestHandler):
             return False
 
     def _authorized(self, parsed):
+        if parsed.path == '/api/boot-start':
+            return self._access_admin(parsed) and (not WEB_CONFIG.api_key() or self._has_access_token(parsed))
         if getattr(self, "_scoped_key", None):
             return True  # Gate already checked method, scope, account and rate.
         if parsed.path == "/api/remote-management" and not is_loopback_host(self.client_address[0]):
@@ -19871,7 +20233,7 @@ class CfquantWebHandler(BaseHTTPRequestHandler):
         api_key = WEB_CONFIG.api_key()
         if not api_key:
             return True
-        return self._api_key_valid(parsed)
+        return self._api_key_valid(parsed) or self._desktop_local_key_valid(parsed)
 
     def _handle_update_upload(self, parsed):
         try:
@@ -20012,6 +20374,9 @@ class CfquantWebHandler(BaseHTTPRequestHandler):
     def _handle_api_get(self, parsed):
         if not self._authorized(parsed):
             self._write_json(fail("invalid credentials", 401), status=401)
+            return
+        if parsed.path == '/api/boot-start':
+            self._handle_boot_start(parsed)
             return
         query = urllib.parse.parse_qs(parsed.query)
         scoped = getattr(self, "_scoped_key", None)
@@ -20207,6 +20572,10 @@ class CfquantWebHandler(BaseHTTPRequestHandler):
                 from .buffer_settings import load_settings, system_performance
                 self._write_json(ok(dict(configured=load_settings(),
                     current=system_performance(pipe_hub_info(), TRADING_MONITOR.health()))))
+            elif parsed.path == "/api/monitor/channel-load":
+                from .channel_load import load_report
+                parent = int(os.environ.get("CFQUANT_CENTER_PARENT_PID") or 0)
+                self._write_json(ok(load_report(PIPE_HUB._read_status_file(), parent)))
             elif parsed.path == "/api/monitor/runtime":
                 self._write_json(ok(TRADING_MONITOR.query_runtime(
                     start=(query.get("start") or [None])[0],
@@ -20467,7 +20836,9 @@ class CfquantWebHandler(BaseHTTPRequestHandler):
                 "clients": manager.count(),
                 "status": store.status(),
             })
-            if diagnostic:
+            with store._lock:
+                single = (store._subscriptions.get(subscribe_id) or {}).get("kind") == "quote"
+            if diagnostic or single:
                 for event in store.latest(limit=1, subscribe_id=subscribe_id):
                     client.send_json({"type": "quote", "event": event})
             self.request.settimeout(30)
@@ -20655,7 +21026,7 @@ def spawn_reloaded_web_server(reload_request):
     except Exception:
         port = fallback_port
     restart_script = os.path.join(BASE_DIR, "restart_cfquant.bat")
-    hidden_batch_runner = os.path.join(BASE_DIR, "run_hidden_batch.vbs")
+    hidden_batch_runner = os.path.join(BASE_DIR, "cfquant", "launcher", "run_hidden_batch.vbs")
     use_restart_script = (os.name == "nt" and os.path.isfile(restart_script)
                           and not os.environ.get("CFQUANT_MANAGEMENT_TOKEN_FILE"))
     if use_restart_script:

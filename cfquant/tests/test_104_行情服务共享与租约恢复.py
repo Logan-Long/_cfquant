@@ -13,6 +13,32 @@ from cfquant.protocol import loads_message, pack_request
 from cfquant.quote_service import ProjectQuoteService
 
 
+def test_web_single_quote_callback_and_early_snapshot(monkeypatch):
+    callbacks, sent = {}, []
+    store = web.QuoteSubscriptionStore(manager=SimpleNamespace(count=lambda: 1, broadcast=sent.append))
+    monkeypatch.setattr(web, 'QUOTES', store)
+    monkeypatch.setattr(web.CLIENTS, 'add_callback', callbacks.__setitem__)
+    monkeypatch.setattr(web.CLIENTS, 'remove_callback', lambda key, callback: callbacks.pop(key))
+    monkeypatch.setattr(store, '_request_unsubscribe', lambda *args, **kwargs: True)
+
+    def subscribe(action, params, **kwargs):
+        callbacks['quote'](dict(event=params['callback_event'], subscription_id=42,
+                                data={'000001.SZ': [{'close': 12.5}]}))
+        return dict(result={'subscribe_id': 42}, bridge_id='default', channel='normal', mode='ctypes',
+                    data_provider='test', data_provider_account_type='STOCK', fallback=False)
+
+    monkeypatch.setattr(web, 'data_provider_request', subscribe)
+    result = web.subscribe_single_quote({'stock_code': '000001.SZ'})
+    assert result['subscribe_id'] == '42'
+    assert store.latest(subscribe_id='42')[0]['data']['000001.SZ'][0]['close'] == 12.5
+    callbacks['quote'](dict(event='quote:another', subscription_id=42, data={}))
+    assert len(sent) == 1
+    callbacks['quote'](dict(event=sent[0]['event'], subscription_id=42, data={'000001.SZ': [{'close': 13}]}))
+    assert len(sent) == 2
+    store.close()
+    assert not callbacks
+
+
 @pytest.fixture
 def service(monkeypatch):
     callbacks, subscribed, unsubscribed, listeners = {}, [], [], []

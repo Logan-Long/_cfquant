@@ -47,11 +47,14 @@ __all__ = [
 # submodule. The external runtime manager needs Python 3.7 syntax/dataclasses
 # and must not be imported (or exported by import *) inside that interpreter.
 if _sys.version_info >= (3, 7):
+    from .management import deploy, ManagementError
     from .qmt_python_runtime import (
         QmtPythonRuntime, QmtPythonRuntimeError, QmtPythonPackage, QmtPythonProgress,
     )
 
     __all__.extend([
+        "deploy",
+        "ManagementError",
         "QmtPythonRuntime",
         "QmtPythonRuntimeError",
         "QmtPythonPackage",

@@ -31,7 +31,7 @@ def test_old_pip_upgrades_with_mirror_fallback_before_any_project_install(monkey
         events.append(command)
         if command[1] == "-c":
             return outcome(output=next(versions))
-        if install.PIP_BOOTSTRAP_REQUIREMENT in command and "https://pypi.org/simple" in command:
+        if install.PIP_BOOTSTRAP_REQUIREMENT in command and install.DEFAULT_PIP_INDEX_URL in command:
             return outcome(1, "Could not fetch URL: connection reset")
         return outcome(output="installed")
     monkeypatch.setattr(install, "_run_pip_attempt", attempt)
@@ -78,7 +78,7 @@ def test_bootstrap_failure_never_installs_or_uninstalls_project(monkeypatch, tmp
 
 def test_updater_stops_on_toolchain_failure_before_requirements_or_source(monkeypatch, tmp_path):
     (tmp_path / "pyproject.toml").write_text('[project]\nversion="0.2.90"', encoding="utf-8")
-    (tmp_path / "requirements.txt").write_text("packaging\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("missing-cfquant-test-package\n", encoding="utf-8")
     monkeypatch.setattr(install, "_probe_pip_version", lambda *a, **kw:
                         dict(outcome(1, "No module named pip"), version="", compatible=False))
     monkeypatch.setattr(install, "_run_pip_with_sources", lambda *a, **kw: pytest.fail("must stop"))

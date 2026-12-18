@@ -4,6 +4,26 @@
 
 ## 最小接入
 
+单 QMT 极致模式推荐使用 `cfquant.deploy()`。先在第三方 Python 环境安装包含此接口的 CFQuant，安装并关闭目标券商 QMT，以 Windows 管理员身份启动宿主程序。资金账号用字符串保留前导零，`live` 必须明确传入布尔值，模拟用 `False`，实盘用 `True`。
+
+```python
+import cfquant
+
+runtime = cfquant.deploy('YOUR_ACCOUNT_ID', r'D:\QMT', live=False)
+```
+
+接口先检查 QMT 目录，再验证并复用同一系统用户的本机服务；端口空闲时准备独立服务目录并在后台启动。新绑定启用桥接策略自运行和 QMT 自动启动，由 QMT 自行登录，不向第三方索取密码。若有登录或验证码提示，请在 QMT 中完成。已有服务的启动策略仍然生效，禁止自动启动时请手动打开 QMT。
+
+成功返回 `RuntimeManager` 时，目标桥接已就绪，当前进程的 SDK 已连接该服务。重复调用不会改写已有绑定或强制重启 QMT。返回的服务可能由其他程序共用，退出时不要无条件调用 `stop()`。
+
+- 信用账号传 `account_type='CREDIT'`，默认 `STOCK`。双 QMT、同账号多桥接或需要修改配置时，请使用下方分步接口。
+- `port` 默认为 `8765`。新服务默认目录为 `%LOCALAPPDATA%\cfquant-managed`；显式指定 `home` 时，已运行的实例必须使用相同目录。
+- `timeout` 仅控制等待桥接的秒数，默认 120。接口同步执行，桌面应用建议在工作线程调用，传 `on_progress=lambda stage, message: print(stage, message)` 接收 `check`、`attach` 或 `start`、`binding`、`wait`、`ready` 阶段和中文提示。
+- 参数或目录无效抛出 `ValueError`。捕获 `cfquant.ManagementError` 后按 `error.code` 处理：`admin_required` 请提升宿主权限；`local_attach_failed` 或 `instance_mismatch` 请核对端口、运行用户和目录；`qmt_running` 请确认可以关闭目标终端后手动关闭并重试。
+- `binding_conflict` 表示目录、模式、模拟实盘标记或启用状态不匹配，`ambiguous_account` 表示存在多条匹配绑定。请在控制台确认，不要自动覆盖。`deployment_failed` 请检查控制台并修复部署；`qmt_not_ready` 请检查 QMT 登录和策略运行状态。失败时服务和已保存的绑定可能仍在，处理后可重新调用。
+
+## 分步部署
+
 先在第三方项目的 Python 环境安装支持管理 SDK 的 cfquant。首次部署时关闭目标 QMT；下面的示例不会下单。
 
 **Windows 权限**：请以管理员身份运行负责启动和管理本机 CFQuant 的宿主程序（例如从管理员终端启动 Python），让后台服务继承管理员权限，以便完成 QMT 登录自动化等操作。直接调用 Python 或管理 SDK 不经过批处理入口的 UAC 提权检查；Windows 管理员权限与管理 API 的访问凭据分别配置，接口鉴权见下文[生命周期、鉴权和目录](#生命周期鉴权和目录)。
@@ -52,6 +72,24 @@ else:
 `configure_client()` 当前配置 `transport="center"`，基础行情和交易请求走 `SDK → A → QMT`；管理 API 由 A 的业务工作进程提供，原有 HTTP 路径和认证保持兼容。Web 页面可以关闭，后台任务和管理接口继续运行。0.2.82/0.2.83 发布包中的该方法仍配置旧 Web 路由，使用这些版本时请在它之后、创建行情或交易客户端之前执行 `cfquant.configure(transport="center")`。
 
 QMT 的安装、登录、必要的终端组件下载和权限仍需完成。`strategy_autorun` 控制桥接策略自运行，`auto_start_qmt` 控制 QMT 进程启动，两者独立。自动启动不表示自动处理验证码或登录密码。
+
+## 自动接入已经运行的本机服务
+
+```python
+from cfquant.management import RuntimeManager
+
+runtime = RuntimeManager.attach_local("http://127.0.0.1:8765")
+status = runtime.status()
+accounts = runtime.accounts.list()
+```
+
+`attach_local()` 校验监听进程属于当前操作系统用户，再从该进程实际使用的数据目录取得本机认证信息；不启动另一套服务，不搬迁配置，也不修改密码或 API Key。每次请求重新确认进程身份，凭据不经过浏览器。本机地址支持 `127.0.0.1`、`localhost` 和 `::1`；远程服务继续使用显式 API Key。
+
+支持本机桌面认证的核心在 `/api/health` 中返回 `desktop_local_auth: 1`。该认证允许已验证的本机原生客户端访问账户查询、绑定配置、监控及服务状态、重启和停止接口，以及算法任务的列表、详情、创建、暂停、恢复和取消六个接口（`/api/trade/algo/*` 中对应的固定 POST 路径）。普通下单、密钥管理或密码重置等未列入桌面白名单的接口继续使用原有认证；项目更新等其他管理接口继续使用显式管理凭据。
+
+旧版核心若已有主 API Key，可直接复用。旧版仅启用密码登录、没有主 API Key 时，需要升级核心并重启，或在客户端手动登录；自动接入不会重置密码或代为生成主 API Key。不同 Windows 用户或数据目录权限不足时也需手动连接。
+
+
 
 ## QMT 启动策略
 

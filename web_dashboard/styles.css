@@ -31,6 +31,10 @@
 .monitor-account small { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
 .monitor-dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
 .monitor-notification-dialog { width: min(760px, calc(100vw - 32px)); }
+.monitor-delivery { display:grid; grid-template-columns: 1.4fr 1.3fr 1fr 1fr; gap:8px; padding:8px 0; border-bottom:1px solid var(--line); font-size:12px; overflow-wrap:anywhere; }
+#monitorHistory { max-height:260px; overflow:auto; margin-top:8px; }
+#monitorHistoryRefresh { margin-top:10px; }
+@media (max-width:640px) { .monitor-delivery { grid-template-columns:1fr 1fr; } }
 .monitor-notification-fieldset { margin: 18px 0 0; padding: 14px 0 0; border: 0; border-top: 1px solid var(--line); }
 .monitor-notification-fieldset legend { padding-right: 12px; font-size: 13px; font-weight: 600; }
 .monitor-notification-events, .monitor-notification-weekdays { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 10px; }
@@ -70,6 +74,17 @@
 .monitor-stat strong { font-size: clamp(18px, 1.65vw, 28px); font-weight: 650; letter-spacing: -.03em; overflow-wrap: anywhere; }
 .monitor-stat small { font-size: 11px; color: var(--muted); line-height: 1.5; }
 .monitor-stat.has-issues strong, .monitor-error-text { color: var(--danger); }
+.monitor-load { min-width: 0; }
+.monitor-load .panel-head { height: auto; flex-wrap: wrap; gap: 6px 16px; }
+#monitorLoadStats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 10px; }
+#monitorLoadStats .monitor-stat { min-width: 0; overflow-wrap: anywhere; background: transparent; border: none; border-radius: 0; padding: 6px 0; }
+#monitorLoadStats strong { font-size: 19px; font-variant-numeric: tabular-nums; }
+#monitorLoadDetails { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 12px; font-size: 13px; }
+#monitorLoadDetails summary { cursor: pointer; font-weight: 600; }
+#monitorLoadDetails h4 { margin: 16px 0 8px; }
+#monitorLoadDetails .monitor-table-wrap { margin-top: 8px; max-height: 340px; }
+#monitorLoadDetails td { font-variant-numeric: tabular-nums; white-space: nowrap; }
+#monitorLoadDetails th { position: sticky; top: 0; z-index: 1; background: var(--panel); }
 .monitor-detail-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); gap: 18px; }
 .monitor-runtime { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); min-width: 0; }
 .monitor-runtime-heading { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; font-size: 13px; }
@@ -108,7 +123,14 @@
 .monitor-runtime-detail .panel-head { align-items: center; }
 .monitor-runtime-detail .monitor-table-wrap { max-height: 520px; }
 .monitor-runtime-detail th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
-.monitor-runtime-dialog { width: min(1180px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); box-sizing: border-box; margin: auto !important; inset: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); overflow: auto; }
+.monitor-runtime-dialog { width: min(1180px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); box-sizing: border-box; margin: auto !important; inset: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); }
+#monitorRuntimeDetail[open] { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+#monitorRuntimeDetail > .panel-head { display: flex; flex: none; flex-wrap: nowrap; align-items: center; height: auto; padding: 10px 16px; margin: 0; }
+#monitorRuntimeDetailTitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#monitorRuntimeDetailClose { flex: none; width: auto !important; }
+#monitorRuntimeScroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 12px 16px 16px; }
+#monitorRuntimeScroll svg { touch-action: pan-y; }
+body:has(#monitorRuntimeDetail[open]) { overflow: hidden; }
 .monitor-runtime-dialog::backdrop { background: rgb(15 23 42 / 54%); }
 .monitor-runtime-dialog [hidden] { display: none !important; }
 .monitor-runtime-dialog .panel-head { position: static; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 4px 0 16px; background: var(--panel); }

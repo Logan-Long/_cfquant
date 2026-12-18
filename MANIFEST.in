@@ -5,6 +5,7 @@ include cfquant_web_server.py
 include cfquant_pipe_hub.py
 
 recursive-include cfquant *.py
+include cfquant/launcher/*.ps1 cfquant/launcher/*.vbs
 include cfquant/qmt_component_agent.js
 include cfquant/qmt_strategy_agent.js
 include cfquant/qmt_vm_agent.js

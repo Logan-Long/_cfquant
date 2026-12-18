@@ -105,6 +105,19 @@ def test_route_reload_ambiguity_and_secret_free_registry(tmp_path):
     center.close()
 
 
+@pytest.mark.parametrize('provider, expected', [('', 'second'), ('first', 'first')])
+def test_shared_quote_defaults_to_enabled_default_account(tmp_path, monkeypatch, provider, expected):
+    monkeypatch.delenv('CFQUANT_QUOTE_BRIDGE_ID', raising=False)
+    path = tmp_path / 'routes.json'
+    path.write_text(json.dumps(dict(default_account_key='second', data_provider_account_key=provider,
+                                    account_configs={'first': dict(account_id='100', bridge_id='b'),
+                                                     'second': dict(account_id='200', bridge_id='c')})))
+    routes = CenterRoutes(path)
+    route = routes.quote_route()
+    assert route['account_key'] == expected
+    assert routes.quote_source() == route['bridge_id']
+
+
 def test_routes_preserve_market_account_mode_and_provider(tmp_path, monkeypatch):
     path = tmp_path / 'routes.json'
     path.write_text(json.dumps(dict(data_provider_account_key='one', account_configs={
@@ -335,6 +348,9 @@ def broker(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows named pipes')
 def test_real_pipe_center_tcp_fanout_requests_and_trade(broker, tmp_path, monkeypatch):
+    from cfquant.tx_trade_bridge import TxTradeBridge
+    from cfquant.xttrader import XtQuantTrader
+    from cfquant.xttype import StockAccount
     from cfquant.pipe_hub import CfquantPipeHub
     from cfquant.pipe_transport import PipeTxClient
     from cfquant.center_client import CenterRpcClient
@@ -362,6 +378,9 @@ def test_real_pipe_center_tcp_fanout_requests_and_trade(broker, tmp_path, monkey
         # Probe through TCP; no Web module/process participates.
         eventually(lambda: bool(hub.center.tx.running))
         assert hub.center.status()['connected']
+        bridge = TxTradeBridge(SimpleNamespace(get_trade_detail_data=lambda *args: []),
+                               show=False, order_meta_enabled=False)
+        bridge.tx = qmt
         def respond():
             while not stop.is_set():
                 try:
@@ -373,6 +392,9 @@ def test_real_pipe_center_tcp_fanout_requests_and_trade(broker, tmp_path, monkey
                     continue
                 if msg['action'] == 'xttrader.subscribe':
                     registrations.add(msg['client_id'])
+                if msg['action'] == 'xttrader.query_stock_positions':
+                    bridge._handle_raw(raw)
+                    continue
                 qmt.push('response', pack_response(msg['id'], result=0 if msg['action'] == 'xttrader.subscribe' else {'ok': True}), msg['client_id'])
         threading.Thread(target=respond, daemon=True).start()
         client1.add_callback('__event__', events1.append)
@@ -394,6 +416,20 @@ def test_real_pipe_center_tcp_fanout_requests_and_trade(broker, tmp_path, monkey
         assert [loads_message(raw_tx.Q.get(timeout=3))['data']['quotes']['000001.SZ']['time']
                 for _ in range(10)] == list(range(10))
         assert client1.request('xtdata.get_full_tick', {}) == {'ok': True}
+        trader = XtQuantTrader()
+        monkeypatch.setattr(trader, '_get_client', lambda *args: client1)
+        timing = {}
+        assert trader.query_stock_positions(StockAccount('TEST'), response_meta=timing) == []
+        center, qmt_time = timing['center'], timing['qmt']
+        assert center['queue_ms'] >= 0 and center['roundtrip_ms'] >= 0
+        assert qmt_time['receive_queue_ms'] >= 0
+        native = qmt_time['native_calls'][0]
+        stamps = [timing['sdk']['started_at'], center['received_at'], center['dispatch_at'],
+                  center['forward_at'], qmt_time['received_at'], qmt_time['dequeued_at'],
+                  qmt_time['dispatch_at'], native['started_at'], native['finished_at'],
+                  qmt_time['finished_at'], qmt_time['encoded_at'], center['response_received_at'],
+                  center['reply_at'], timing['rpc']['received_at'], timing['sdk']['finished_at']]
+        assert stamps == sorted(stamps)
         client1.request('xttrader.unsubscribe', {'account_id': 'TEST'})
         qmt.push('event', pack_event('trader:on_stock_trade', {'trade_id': 'fixture'}, channel), channel)
         eventually(lambda: len(events2) == 2)

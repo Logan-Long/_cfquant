@@ -9,6 +9,7 @@ from .diagnostic_context import VersionedErrorMixin
 
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -110,6 +111,7 @@ class RuntimeManager:
         self.api_key = api_key
         self.timeout = float(timeout)
         self.attached = base_url is not None
+        self._local_attach = False
         self.pipe_name = pipe_name or r"\\.\pipe\cfquant_pipe_hub"
         self._process = None
         self.accounts = AccountManager(self)
@@ -121,6 +123,20 @@ class RuntimeManager:
     @property
     def _token_file(self):
         return self.home / "management.key"
+
+    @classmethod
+    def attach_local(cls, base_url="http://127.0.0.1:8765", **options):
+        """Reuse a running service owned by this OS user without entering a key.
+
+        Does not install, start, reset, or move the existing deployment. Each
+        request rechecks the listener identity; remote URLs are not accepted.
+        """
+        from .local_connection import discover_local_service, _NoRedirect
+        connection = discover_local_service(base_url)
+        runtime = cls(base_url=connection["endpoint"], **options)
+        runtime._local_attach = True
+        runtime._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        return runtime
 
     def _token(self, create=False):
         if create:
@@ -139,7 +155,15 @@ class RuntimeManager:
 
     def _request(self, method, path, body=None, timeout=None):
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self.api_key:
+        if self._local_attach:
+            from .local_connection import discover_local_service
+            try:
+                headers.update(discover_local_service(self.base_url)["headers"])
+            except (ConnectionError, urllib.error.URLError) as error:
+                raise ManagementError("Local service is unavailable", "service_unavailable") from error
+            except Exception as error:
+                raise ManagementError("Cannot verify local service ownership or credentials", "local_attach_failed") from error
+        elif self.api_key:
             headers["X-API-Key"] = self.api_key
         elif not self.attached:
             token = self._token()
@@ -367,6 +391,72 @@ class RuntimeManager:
         configure(host=info.get("socket_host"), port=info.get("socket_port"), transport="center")
 
 
+def _check_deploy_permissions():
+    if os.name == 'nt':
+        import ctypes
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            raise ManagementError('请以 Windows 管理员身份运行宿主程序', 'admin_required')
+
+
+def deploy(account_id, qmt_dir, *, live, account_type='STOCK', home=None, port=8765,
+           timeout=120, on_progress=None):
+    """Deploy or reuse a local single-QMT binding and return its ready manager."""
+    from .qmt_strategy_deploy import qmt_root
+
+    if not isinstance(live, bool):
+        raise ValueError('live must be True or False')
+    if not isinstance(timeout, (float, int)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('timeout must be a positive finite number')
+    account_id = str(account_id if account_id is not None else '').strip()
+    account_type = str(account_type).strip().upper()
+    if not account_id or account_type not in ('STOCK', 'CREDIT'):
+        raise ValueError('account_id and account_type (STOCK or CREDIT) are required')
+    if qmt_dir is None or not os.fsdecode(qmt_dir).strip():
+        raise ValueError('qmt_dir is required')
+
+    def report(stage, message):
+        if on_progress is not None:
+            on_progress(stage, message)
+
+    report('check', '检查 QMT 目录和本机服务')
+    root = qmt_root(_path(os.fsdecode(qmt_dir)), validate=True)
+    runtime = RuntimeManager(home=home, port=port)
+    if runtime._listening():
+        report('attach', '验证并接入本机服务')
+        try:
+            attached = RuntimeManager.attach_local(runtime.base_url, port=runtime.port)
+        except Exception as error:
+            raise ManagementError('端口已占用，无法验证本机 CFQuant 服务，请检查端口和运行用户',
+                                  'local_attach_failed') from error
+        status = attached.status()
+        if home is not None and _path(status['state_dir']) != runtime.home:
+            raise ManagementError('指定目录与运行中的服务不一致', 'instance_mismatch')
+        if not status.get('ready'):
+            raise ManagementError('本机服务尚未就绪，请稍后重试', 'service_unavailable')
+        runtime = attached
+    else:
+        _check_deploy_permissions()
+        report('start', '准备并启动本机 CFQuant 服务')
+        runtime.start()
+
+    report('binding', '检查账号绑定和桥接策略')
+    result = runtime.accounts.upsert(account_id, root, account_type=account_type, mode='lite',
+                                     live=live, auto_start_qmt=True, qmt_auto_login={'auto_fill_credentials': False},
+                                     _initialize=not runtime.attached, _reuse_binding=True)
+    row = result['account']
+    core = result.get('qmt_core_deploy') or {}
+    strategy = result.get('qmt_strategy_deploy') or {}
+    if (core.get('summary') or {}).get('ok') is False:
+        raise ManagementError('QMT 环境部署失败，请检查控制台部署状态', 'deployment_failed', details=core)
+    if strategy.get('error') or any(target.get('state') == 'error' for target in strategy.get('targets', [])):
+        raise ManagementError('QMT 策略部署失败，请检查控制台部署状态', 'deployment_failed', details=strategy)
+    report('wait', '等待桥接上线，请确认 QMT 已启动并完成登录和验证')
+    runtime.wait_ready(account_id, account_type=account_type, bridge_id=row.get('bridge_id'), timeout=timeout)
+    runtime.configure_client()
+    report('ready', '桥接已就绪，当前进程已连接 CFQuant')
+    return runtime
+
+
 class RemoteManager:
     """Opt-in connection using a project API key created on the official site."""
 
@@ -442,7 +532,7 @@ class AccountManager:
 
     def upsert(self, account_id, qmt_dir, *, account_type="STOCK", mode="ctypes",
                auto_start_qmt=False, deploy_strategy=True, strategy_autorun=True,
-               live=True, auto_close_qmt=False, force=False, _initialize=False, **options):
+               live=True, auto_close_qmt=False, force=False, _initialize=False, _reuse_binding=False, **options):
         for name, value in (("auto_start_qmt", auto_start_qmt), ("deploy_strategy", deploy_strategy),
                             ("strategy_autorun", strategy_autorun), ("live", live),
                             ("auto_close_qmt", auto_close_qmt)):
@@ -463,6 +553,16 @@ class AccountManager:
                       and (not body.get("bridge_id") or body["bridge_id"] == row["bridge_id"])]
         if len(candidates) > 1:
             raise ManagementError("Specify bridge_id for this account", "ambiguous_account")
+        if _reuse_binding:
+            if candidates:
+                from .qmt_strategy_deploy import qmt_root
+                row = candidates[0]
+                strategy = row.get('qmt_strategy') or {}
+                if (not row.get('enabled') or not row.get('qmt_dir') or qmt_root(row['qmt_dir']) != qmt_dir
+                        or row.get('mode') != mode or strategy.get('live') is not live or not strategy.get('enabled')):
+                    raise ManagementError('已有绑定与部署参数不一致或已禁用，请在控制台确认', 'binding_conflict')
+                return {'unchanged': True, 'account': row}
+            _check_deploy_permissions()
         if candidates and not force:
             row = candidates[0]
             def equal(key, value):

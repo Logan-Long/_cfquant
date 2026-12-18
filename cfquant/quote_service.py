@@ -18,6 +18,7 @@ class ProjectQuoteService:
         self._acquire_lock = threading.RLock()
         self._callbacks = {}
         self._diagnostics = {}
+        self._ordered = {}
         self._source = {}
         self._route = None
         self._pending = None
@@ -40,8 +41,10 @@ class ProjectQuoteService:
                 self._thread.start()
 
     def acquire(self, key, codes, callback=None, purpose="user", source=None, diagnostic=False,
-                reuse_source=False):
+                reuse_source=False, ordered=False):
         codes = quote_scope(codes)
+        if ordered and diagnostic:
+            raise ValueError('ordered consumers cannot request diagnostic envelopes')
         source = {key: value for key, value in (source or {}).items()
                   if key in ("bridge_id", "channel", "account_id", "account_type", "account_key") and value}
         with self._acquire_lock:
@@ -60,19 +63,30 @@ class ProjectQuoteService:
                                 raise ValueError("shared quotes already use another %s; release existing consumers first" % name)
                 else:
                     self._source = source
+            if ordered:
+                with self._lock:
+                    if key not in self._ordered:
+                        self._ordered[key] = dict(codes=codes, listener=_QuoteListener(callback, False), lease_id=None)
             if diagnostic:
                 with self._lock:
                     if key not in self._diagnostics:
                         deliver = (lambda batch: callback(batch["batch"])) if callback else None
                         self._diagnostics[key] = dict(codes=codes, listener=_QuoteListener(deliver, True), lease_id=None)
             try:
-                lease = self.feed.acquire(key, codes, None if diagnostic else callback, purpose)
+                lease = self.feed.acquire(key, codes, None if diagnostic or ordered else callback, purpose)
             except BaseException:
                 with self._lock:
                     row = self._diagnostics.pop(key, None)
                 if row:
                     row["listener"].close()
+                with self._lock:
+                    ordered_row = self._ordered.pop(key, None)
+                if ordered_row:
+                    ordered_row['listener'].close()
                 raise
+            if ordered:
+                with self._lock:
+                    self._ordered[key]['lease_id'] = lease
             if diagnostic:
                 with self._lock:
                     self._diagnostics[key]["lease_id"] = lease
@@ -81,6 +95,8 @@ class ProjectQuoteService:
     def release(self, lease_id):
         result = self.feed.release(int(lease_id))
         with self._lock:
+            for key in [key for key, row in self._ordered.items() if row['lease_id'] == int(lease_id)]:
+                self._ordered.pop(key)['listener'].close()
             keys = [key for key, row in self._diagnostics.items() if row["lease_id"] == int(lease_id)]
             for key in keys:
                 self._diagnostics.pop(key)["listener"].close()
@@ -144,6 +160,14 @@ class ProjectQuoteService:
             callback = self._callbacks.get(event.get("event"))
         if callback:
             payload = event.get("data")
+            quotes = payload.get('quotes') if isinstance(payload, dict) and payload.get('schema') == 'cfquant.quote_latency.v1' else payload
+            if isinstance(quotes, dict):
+                with self._lock:
+                    ordered = list(self._ordered.values())
+                # Feed raw batches before display-cache merging, including frames
+                # received during the upstream subscription acknowledgement.
+                for row in ordered:
+                    row['listener'].push({code: value for code, value in quotes.items() if quote_matches(code, row['codes'])})
             if isinstance(payload, dict) and payload.get("schema") == "cfquant.quote_latency.v1":
                 quotes = payload.get("quotes") or {}
                 callback(quotes)
@@ -203,6 +227,9 @@ class ProjectQuoteService:
             for row in self._diagnostics.values():
                 row["listener"].close()
             self._diagnostics.clear()
+            for row in self._ordered.values():
+                row['listener'].close()
+            self._ordered.clear()
             if self._started:
                 self._remove_callback("quote", self._on_quote)
                 self._started = False

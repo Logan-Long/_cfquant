@@ -12,6 +12,7 @@ from cfquant import notify
 from cfquant import webhook
 from cfquant import runtime_services as web
 import time
+import threading
 from cfquant.monitor_notifications import MonitorNotificationService
 from cfquant.monitor_notifications import normalize_config
 
@@ -276,3 +277,80 @@ def test_test_channel_bypasses_schedule_and_returns_failures(tmp_path):
     assert result == {"sent": 1, "failed": 0, "errors": []}
     assert calls == ["email"]
     service.close()
+
+
+def test_startup_disconnect_and_account_recovery(tmp_path, monkeypatch):
+    service = MonitorNotificationService(tmp_path / 'notify.json')
+    monkeypatch.setattr(web, 'MONITOR_NOTIFICATIONS', service)
+    events = []
+    service._deliver = lambda kind, target, event: events.append(event)
+    monitor = web.ChannelStatusMonitor()
+    clock = [1000.0]
+    monkeypatch.setattr(web, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time,
+                                                   localtime=time.localtime, strftime=time.strftime))
+    service.configure(dict(enabled=True, event_types=['startup_timeout', 'qmt_reconnect', 'qmt_unresponsive',
+                           'account_failure', 'account_recovery'], webhooks=[dict(url='https://example.invalid')]))
+    try:
+        key = ('default', 'ctypes', 'normal')
+        for seconds, online in [(0, False), (59, False), (60, False), (65, False), (70, True),
+                                (75, False), (80, False), (85, True)]:
+            clock[0] = 1000 + seconds
+            monitor._observe_channel(key, online)
+        cache = web.AccountDataCache()
+        for success in (False, False, False, False, True):
+            cache._store_result('default', 'normal', 'paper', {'asset': dict(ok=success)}, ['asset'])
+            clock[0] += 5
+        service._queue.join()
+        assert [(row['event_type'], row['payload']['duration_seconds']) for row in events] == [
+            ('startup_timeout', 60), ('qmt_reconnect', 70), ('qmt_unresponsive', 0), ('qmt_reconnect', 10),
+            ('account_failure', 10), ('account_recovery', 20)]
+        assert len(service.settings()['history']) == 6
+        assert 'paper' not in str(service.settings()['history'])
+    finally:
+        service.close()
+
+
+def test_optional_channel_keeps_reconnect_without_startup_alarm(monkeypatch):
+    monitor = web.ChannelStatusMonitor()
+    recorded = []
+    monkeypatch.setattr(web, '_record_monitor_notification', lambda *args, **kwargs: recorded.append(args))
+    key = ('optional', 'ctypes', 'trade')
+    for online in [False, False, True, True]:
+        monitor._observe_channel(key, online, expected=False)
+    assert len(recorded) == 1 and recorded[0][3:5] == (False, True)
+
+
+def test_external_receiver_and_delivery_history(tmp_path):
+    from cfquant.heartbeat_receiver import HeartbeatWatch, ThreadingHTTPServer, Receiver
+    messages = []
+    service = MonitorNotificationService(tmp_path / 'notify.json')
+    with ThreadingHTTPServer(('127.0.0.1', 0), Receiver) as server:
+        server.endpoint = b'/heartbeat/testing'
+        watch = server.watch = HeartbeatWatch(30, messages.append)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = 'http://127.0.0.1:%d/heartbeat/testing' % server.server_port
+            service.configure(dict(enabled=True, event_types=['heartbeat','system_error'],
+                                   webhooks=[dict(type='watchdog', url=url)]))
+            watch.last -= 35
+            assert service.test_channel()['sent'] == 1
+            watch.check()
+            watch.check()
+            assert len(messages) == 1
+            service.record_system_error('not a heartbeat')
+            for _ in range(2):
+                assert service.notify('heartbeat', payload={'private': 'x' * 5000})
+            service._queue.join()
+            watch.check()
+            watch.check()
+            assert len(messages) == 2 and '恢复' in messages[-1]
+            server.endpoint = b'/other'
+            assert service.test_channel()['failed'] == 1
+            rows = service.settings()['history']
+            assert [row['ok'] for row in rows] == [False, True, True, True]
+            assert url not in str(rows)
+        finally:
+            service.close()
+            server.shutdown()
+            thread.join(3)

@@ -111,6 +111,7 @@ def test_sdk_install_failure_preserves_settings(web_config, monkeypatch, tmp_pat
     def fail(*args, **kwargs):
         return {"ok": False, "output": "test pip failure"}
     monkeypatch.setattr(web._editable_install, "_run_pip_command", fail)
+    monkeypatch.setattr(web._editable_install, "_dependency_inventory", lambda *args: [])
     with pytest.raises(RuntimeError, match="test pip failure"):
         web.save_python_environment({"mode": "custom", "python_executable": str(executable)})
     assert config.python_environment_info()["mode"] == "default"
@@ -122,13 +123,17 @@ def test_sdk_settings_install_into_target_only(web_config, monkeypatch, tmp_path
     executable = tmp_path / "python.exe"
     executable.touch()
     calls = []
+    def requirements(root, python_exe, **kwargs):
+        assert python_exe == str(executable)
+        return {"ok": True, "skipped": True}
+    monkeypatch.setattr(web._editable_install, "run_requirements_install", requirements)
     def install(command, root, **kwargs):
         calls.append(command)
         return {"ok": True}
     monkeypatch.setattr(web._editable_install, "_run_pip_command", install)
     web.save_python_environment({"mode": "custom", "python_executable": str(executable)})
     assert calls[0][:4] == [str(executable), "-m", "pip", "install"]
-    assert "--no-deps" not in calls[0]
+    assert "--no-deps" in calls[0]
     assert web.runtime_python_executable() == web.sys.executable
     assert config.python_environment_info()["runtime_executable"] == web.sys.executable
     web.save_python_environment({"mode": "default"})

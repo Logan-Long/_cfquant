@@ -10,6 +10,7 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
+import cfquant
 from cfquant.management import ManagementError, RuntimeManager
 from cfquant.tests.test_067_QMT策略网页配置接口 import login_credentials
 
@@ -85,6 +86,77 @@ def test_initialize_and_repeat_binding_over_http(service, tmp_path, auto_start, 
     assert runtime.initialize('TEST_ONLY', str(tmp_path / 'qmt'), **kwargs)['unchanged']
     assert len(service.launches) == 1
     assert len(runtime.accounts.list()) == 1
+
+
+@pytest.fixture
+def deploy_root(tmp_path, monkeypatch):
+    root = tmp_path / '测试 QMT'
+    for directory in ('bin.x64', 'config', 'formulas'):
+        (root / directory).mkdir(parents=True)
+    (root / 'bin.x64/XtItClient.exe').touch()
+    (root / 'config/indexUserConfig.xml').touch()
+    monkeypatch.setattr(cfquant.management, '_check_deploy_permissions', lambda: None)
+    return root
+
+
+def test_deploy_and_reuse_over_http(service, deploy_root, monkeypatch):
+    events = []
+    monkeypatch.setattr(RuntimeManager, '_listening', lambda self: False)
+    monkeypatch.setattr(RuntimeManager, 'start', lambda self: self.status())
+    monkeypatch.setattr(RuntimeManager, 'wait_ready', lambda self, account_id, **kwargs: events.append(kwargs))
+    monkeypatch.setattr(cfquant, 'configure', lambda **kwargs: events.append(kwargs['transport']))
+    options = dict(home=service.runtime.home, port=service.server.server_port, account_type='credit',
+                   on_progress=lambda stage, message: events.append(stage))
+    runtime = cfquant.deploy(' 001 ', deploy_root / 'bin.x64', live=False, **options)
+    row = next(iter(runtime.accounts.list().values()))
+    assert row['mode'] == 'lite' and row['qmt_strategy']['live'] is False
+    assert row['qmt_strategy']['autorun'] and row['account_id'] == '001'
+    assert service.launches == [{'enabled': True, 'auto_fill_credentials': False}]
+    assert events == ['check', 'start', 'binding', 'wait',
+                      dict(account_type='CREDIT', bridge_id=row['bridge_id'], timeout=120), 'center', 'ready']
+    monkeypatch.setattr(RuntimeManager, '_listening', lambda self: True)
+    monkeypatch.setattr(RuntimeManager, 'attach_local', lambda *args, **kwargs: runtime)
+    assert cfquant.deploy('001', deploy_root, live=False, **options) is runtime
+    assert 'attach' in events
+    with pytest.raises(ManagementError) as error:
+        cfquant.deploy('001', deploy_root, live=True, **options)
+    assert error.value.code == 'binding_conflict'
+    assert len(service.launches) == 1
+
+
+@pytest.mark.parametrize('failure', ['qmt_not_ready', 'deployment_failed'])
+def test_deploy_attached_failure_keeps_client(service, deploy_root, monkeypatch, failure):
+    from cfquant import local_connection as local
+    monkeypatch.setattr(service.web, 'internal_api_key', lambda: 'test-desktop')
+    monkeypatch.setattr(local, 'discover_local_service', lambda endpoint: {
+        'endpoint': endpoint, 'headers': {local.DESKTOP_HEADER: local.desktop_proof('test-desktop')}})
+    monkeypatch.setattr(cfquant, 'configure', lambda **kwargs: pytest.fail('unexpected configure'))
+    if failure == 'deployment_failed':
+        monkeypatch.setattr(service.web, 'configure_account_qmt_strategies', lambda *args: {'error': 'failed'})
+    def wait(self, *args, **kwargs):
+        assert failure == 'qmt_not_ready'
+        raise ManagementError('not ready', 'qmt_not_ready')
+    monkeypatch.setattr(RuntimeManager, 'wait_ready', wait)
+    with pytest.raises(ManagementError) as error:
+        cfquant.deploy('001', deploy_root, live=False, port=service.server.server_port)
+    assert error.value.code == failure
+    assert len(service.launches) == 1
+    assert not service.runtime.status()['setup']['setup_required']
+
+
+def test_deploy_rejects_invalid_inputs_and_unknown_listener(deploy_root, monkeypatch):
+    monkeypatch.setattr(RuntimeManager, '_listening', lambda self: True)
+    monkeypatch.setattr(RuntimeManager, 'start', lambda self: pytest.fail('unexpected start'))
+    def reject(*args, **kwargs):
+        raise ValueError('unknown listener')
+    monkeypatch.setattr(RuntimeManager, 'attach_local', reject)
+    with pytest.raises(ValueError):
+        cfquant.deploy('001', deploy_root, live='False')
+    with pytest.raises(ValueError):
+        cfquant.deploy('001', deploy_root / 'missing', live=False)
+    with pytest.raises(ManagementError) as error:
+        cfquant.deploy('001', deploy_root, live=False)
+    assert error.value.code == 'local_attach_failed'
 
 
 def test_dual_qmt_path_objects_round_trip_over_http(service, tmp_path):

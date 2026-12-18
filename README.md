@@ -25,6 +25,8 @@ CFQuant 让外部 Python 通过熟悉的 MiniQMT / `xtquant` 接口调用大 QMT
 4. 保存后等待环境准备、策略部署和登录完成；需要人工验证时按页面提示处理。
 5. 点击“检测连接”，确认托管策略和所需通道在线，再查询行情、资金与持仓。
 
+日常使用只需双击根目录的 `start_cfquant.bat`。需要重启或停止时，分别运行 `restart_cfquant.bat` 或 `stop_cfquant.bat`。请保留完整目录结构，`cfquant/launcher/` 下的辅助脚本由程序自动调用。
+
 默认使用**单 QMT 极致模式**；双端分工使用[高级模式](docs/高级模式部署指南.md)。系统管理入口策略，无需手工复制代码或新建模型。保存绑定需要重启已运行的 QMT 时，页面会列出受影响账号。
 
 批处理无法启动时，可在项目根目录用同一个解释器安装依赖并启动：
@@ -49,7 +51,7 @@ python -m pip install --upgrade cfquant
 ### 其他启动与集成方式
 
 - **通过配置启动（不推荐）**：支持指定配置文件启动服务，日常部署仍建议使用上面的 Web 配置流程。具体操作见[配置文件启动](docs/python_startup.md#通过配置文件启动不推荐)。
-- **集成到自己的项目**：支持通过管理 SDK 或 HTTP API 管理 CFQuant，完成服务启停、账号绑定、更新与回滚。请以 **Windows 管理员权限**运行负责启动和管理本机 CFQuant 的宿主程序，并配置管理接口凭据；接入示例与权限说明见[第三方项目管理 SDK](docs/第三方项目管理SDK.md)。
+- **集成到自己的项目**：单 QMT 可用 `cfquant.deploy('资金账号', r'D:\QMT', live=False)` 部署模拟账号并等待桥接就绪。首次部署请关闭目标 QMT，以 **Windows 管理员权限**运行宿主程序。进度回调、账号管理、更新与回滚见[第三方项目管理 SDK](docs/第三方项目管理SDK.md)。
 
 ## 先做只读查询
 
@@ -108,7 +110,7 @@ finally:
 <details>
 <summary>项目交流群</summary>
 
-<img width="240" alt="项目交流群二维码" src="https://github.com/user-attachments/assets/1a046bfe-afdd-45ec-a480-8c62f22d716b" />
+<img width="360" height="544" alt="eb20ede9-75f1-46b5-85cc-3cfff5951683" src="https://github.com/user-attachments/assets/685a77ce-8907-4da7-8641-fc870ae6aea1" />
 
 </details>
 

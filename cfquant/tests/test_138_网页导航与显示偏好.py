@@ -15,7 +15,8 @@ def open_console(page, frontend_url):
 def test_pinned_shortcuts_survive_menu_growth_and_navigation(page, frontend_url):
     requests, errors = open_console(page, frontend_url)
     sidebar = page.locator('#primarySidebar')
-    expect(sidebar.locator('.nav-item')).to_have_count(11)
+    expect(sidebar.locator('.nav-item')).to_have_count(12)
+    expect(sidebar.locator('.nav-section').filter(has_text='交易管理').locator('[data-view=algorithms]')).to_have_text('算法交易')
     expect(page.locator('.side-nav .nav-section-title')).to_have_text(['交易管理', '运行管理', '开发调试'])
     expect(page.locator('.sidebar-shortcuts .nav-item')).to_have_text(['接口测试', '使用教程', '系统设置'])
     if page.viewport_size['width'] > 980:
@@ -93,7 +94,7 @@ def test_display_modes_keyboard_tooltips_and_hidden_state_persist(page, frontend
     page.get_by_role('button', name='显示导航栏', exact=True).click()
     expect(sidebar).to_be_visible()
     expect(api).to_have_attribute('aria-current', 'page')
-    expect(sidebar.locator('.nav-icon:visible')).to_have_count(11)
+    expect(sidebar.locator('.nav-icon:visible')).to_have_count(12)
     assert all(method == 'GET' for method, _ in requests)
     assert not errors
 

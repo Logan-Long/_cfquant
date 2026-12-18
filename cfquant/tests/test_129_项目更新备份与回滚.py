@@ -8,8 +8,74 @@ import os
 import subprocess
 import threading
 import zipfile
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+
+@pytest.mark.parametrize("scenario", ["rename", "fallback", "switch_failure", "metadata_failure"])
+def test_qmt_core_staged_swap(tmp_path, monkeypatch, scenario):
+    from cfquant import runtime_services as web
+
+    updater = web.CfquantUpdater(None)
+    source = tmp_path / "source" / "cfquant"
+    current = tmp_path / "qmt" / "bin.x64" / "cfquant"
+    for directory, content in ((source, "new"), (current, "old")):
+        directory.mkdir(parents=True)
+        for name in ("__init__.py", "client.py", "protocol.py"):
+            (directory / name).write_text(content)
+    progress = []
+    monkeypatch.setattr(web._UPDATE_PROGRESS, "callback", progress.append, raising=False)
+    replace = os.replace
+
+    def simulate_replace(src, dst):
+        if scenario == "fallback" and Path(src) == current:
+            raise PermissionError("locked")
+        if scenario == "switch_failure" and Path(src).name.startswith("new_core_"):
+            raise OSError("switch failed")
+        return replace(src, dst)
+
+    def fail_metadata(*args):
+        raise OSError("metadata failed")
+
+    monkeypatch.setattr(os, "replace", simulate_replace)
+    if scenario == "metadata_failure":
+        monkeypatch.setattr(updater, "_write_install_meta", fail_metadata)
+    result = updater.install_local_core_to_qmt_dir(str(current.parent), source_dir=str(source.parent))
+    assert any(item.get("completed_files") == 3 for item in progress), result
+    assert not list((current.parent / ".cfquant_updates").glob("new_core_*"))
+    if scenario.endswith("failure"):
+        assert result["error"] and not result["updated"]
+        assert (current / "client.py").read_text() == "old"
+        return
+    assert result["updated"], result
+    assert ("backup_copy" in result["timings_ms"]) == (scenario == "fallback")
+    assert (Path(result["backup"]["path"]) / "client.py").read_text() == "old"
+    assert (current / "client.py").read_text() == "new"
+    assert updater.install_local_core_to_qmt_dir(str(current.parent), source_dir=str(source.parent))["skipped"]
+
+
+def test_qmt_shared_core_deploys_distinct_entries_once(tmp_path, monkeypatch):
+    from cfquant import runtime_services as web
+
+    rows = {mode: dict(account_key=mode, mode=mode, qmt_dir=str(tmp_path), enabled=True)
+            for mode in ("lite", "ctypes")}
+    cores, entries = [], []
+
+    def install(directory, **kwargs):
+        cores.append(directory)
+        return {"updated": True}
+
+    monkeypatch.setattr(web, "WEB_CONFIG", SimpleNamespace(account_configs=lambda: rows))
+    monkeypatch.setattr(web, "UPDATER", SimpleNamespace(install_local_core_to_qmt_dir=install,
+                        _target_paths=lambda directory: {"python_dir": directory}))
+    monkeypatch.setattr(web, "_deploy_qmt_entry_for_target",
+                        lambda result, target, source: entries.append(target["entry_script"]))
+    monkeypatch.setattr(web, "sync_qmt_bridge_identities", lambda: [])
+    monkeypatch.setattr(web, "refresh_bound_qmt_strategies", lambda source, force: [] if not force else pytest.fail())
+    result = web.auto_deploy_qmt_core_for_all_accounts(sync_entry_scripts=True)
+    assert result["summary"]["ok"]
+    assert len(cores) == 1 and len(set(entries)) == 2
 
 
 @pytest.fixture

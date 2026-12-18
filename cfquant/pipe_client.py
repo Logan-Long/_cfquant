@@ -91,6 +91,7 @@ class PipeRpcClient(object):
             client_id=self.client_id,
             request_id=request_id,
             timeout=effective_timeout,
+            collect_timing=response_meta is not None,
         )
         q = queue.Queue(maxsize=1)
         timing = RpcTiming(response_meta, request_id)

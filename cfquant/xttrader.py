@@ -12,6 +12,7 @@ from .client import CENTER_TRANSPORTS, CfquantError, create_rpc_client
 from .config import get_config
 from .channels import channels_for_bridge, normalize_bridge_id
 from .protocol import new_id
+from .rpc_timing import timed_sdk_call, timing_options
 from .order_meta import positive_order_id
 from .order_identity import prepare_order_remark, order_remark_key, is_unique_order_remark
 from . import xtconstant
@@ -814,32 +815,37 @@ class XtQuantTrader(object):
             return -1
         return seq
 
-    def query_stock_asset(self, account):
+    @timed_sdk_call
+    def query_stock_asset(self, account, *, response_meta=None):
         result = self._trade_request("xttrader.query_stock_asset", {
             "account": _account_payload(account),
-        })
+        }, **timing_options(response_meta))
         return _attach_account_fields(XtAsset.from_any(_first_response_item(result)), account)
 
-    def query_stock_asset_async(self, account, callback):
-        return self._submit_query(self.query_stock_asset, (_account_payload(account),), callback)
+    def query_stock_asset_async(self, account, callback, *, response_meta=None):
+        return self._submit_query(self.query_stock_asset, (_account_payload(account),), callback,
+                                  **timing_options(response_meta))
 
-    def query_stock_orders(self, account, cancelable_only=False):
+    @timed_sdk_call
+    def query_stock_orders(self, account, cancelable_only=False, *, response_meta=None):
         cancelable_only = _truthy_param(cancelable_only)
         result = self._trade_request("xttrader.query_stock_orders", {
             "account": _account_payload(account),
             "cancelable_only": cancelable_only,
-        })
+        }, **timing_options(response_meta))
         order_type = XtCreditOrder if _account_type_value(_account_payload(account).get("account_type")) == xtconstant.CREDIT_ACCOUNT else XtOrder
         orders = to_objects(result, order_type)
         if cancelable_only:
             orders = filter_cancelable_orders(orders)
         return _attach_account_fields(orders, account)
 
-    def query_stock_orders_async(self, account, callback, cancelable_only=False):
-        return self._submit_query(self.query_stock_orders, (_account_payload(account), cancelable_only), callback)
+    def query_stock_orders_async(self, account, callback, cancelable_only=False, *, response_meta=None):
+        return self._submit_query(self.query_stock_orders, (_account_payload(account), cancelable_only), callback,
+                                  **timing_options(response_meta))
 
-    def query_stock_order(self, account, order_id):
-        orders = self.query_stock_orders(account) or []
+    @timed_sdk_call
+    def query_stock_order(self, account, order_id, *, response_meta=None):
+        orders = self.query_stock_orders(account, **timing_options(response_meta)) or []
         target_order_id = str(order_id)
         for order in orders:
             if str(getattr(order, "order_id", "")) == target_order_id:
@@ -850,27 +856,32 @@ class XtQuantTrader(object):
                 return order
         return None
 
-    def query_stock_trades(self, account):
+    @timed_sdk_call
+    def query_stock_trades(self, account, *, response_meta=None):
         result = self._trade_request("xttrader.query_stock_trades", {
             "account": _account_payload(account),
-        })
+        }, **timing_options(response_meta))
         trade_type = XtCreditDeal if _account_type_value(_account_payload(account).get("account_type")) == xtconstant.CREDIT_ACCOUNT else XtTrade
         return _attach_account_fields(to_objects(result, trade_type), account)
 
-    def query_stock_trades_async(self, account, callback):
-        return self._submit_query(self.query_stock_trades, (_account_payload(account),), callback)
+    def query_stock_trades_async(self, account, callback, *, response_meta=None):
+        return self._submit_query(self.query_stock_trades, (_account_payload(account),), callback,
+                                  **timing_options(response_meta))
 
-    def query_stock_positions(self, account):
+    @timed_sdk_call
+    def query_stock_positions(self, account, *, response_meta=None):
         result = self._trade_request("xttrader.query_stock_positions", {
             "account": _account_payload(account),
-        })
+        }, **timing_options(response_meta))
         return _attach_account_fields(to_objects(result, XtPosition), account)
 
-    def query_stock_positions_async(self, account, callback):
-        return self._submit_query(self.query_stock_positions, (_account_payload(account),), callback)
+    def query_stock_positions_async(self, account, callback, *, response_meta=None):
+        return self._submit_query(self.query_stock_positions, (_account_payload(account),), callback,
+                                  **timing_options(response_meta))
 
-    def query_stock_position(self, account, stock_code):
-        positions = self.query_stock_positions(account) or []
+    @timed_sdk_call
+    def query_stock_position(self, account, stock_code, *, response_meta=None):
+        positions = self.query_stock_positions(account, **timing_options(response_meta)) or []
         for position in positions:
             if getattr(position, "stock_code", None) == stock_code:
                 return position
@@ -1322,7 +1333,7 @@ class XtQuantTrader(object):
                     self._client = client
             return client
 
-    def _trade_request(self, action, params=None, timeout=None):
+    def _trade_request(self, action, params=None, timeout=None, response_meta=None):
         params = dict(params or {})
         # No-argument queries still belong to this trader's bound account.
         # A otherwise selects its global default after receiving the request.
@@ -1331,7 +1342,7 @@ class XtQuantTrader(object):
             params["account"] = _account_payload(self.account)
         bridge_id = _bridge_id_from_params(params) or self.bridge_id
         self._register_trader_events(bridge_id)
-        return self._get_client(bridge_id).request(action, params, timeout=timeout)
+        return self._get_client(bridge_id).request(action, params, timeout=timeout, **timing_options(response_meta))
 
     def _resolve_account(self, account):
         account = account or self.account
@@ -1373,7 +1384,12 @@ class XtQuantTrader(object):
             callback(_async_transfer_response(method, result, seq))
         return seq
 
-    def _submit_query(self, function, args, callback, seq=None):
+    def _submit_query(self, function, args, callback, seq=None, response_meta=None):
+        if response_meta is not None:
+            from functools import partial
+            if not isinstance(response_meta, dict):
+                raise TypeError("response_meta must be a dict")
+            function = partial(function, response_meta=response_meta)
         with self._query_lock:
             if self._queries_stopped:
                 raise RuntimeError("trader is stopped; start it before submitting asynchronous queries")

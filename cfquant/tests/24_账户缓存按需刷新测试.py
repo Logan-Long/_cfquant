@@ -463,7 +463,7 @@ def test_failed_queries_back_off_despite_readers_and_callbacks_then_reset(enviro
     assert len(environment.calls) == before + 1
 
 
-def test_pipe_channel_failure_uses_long_retry_backoff(environment, monkeypatch):
+def test_pipe_channel_failure_retries_quickly_then_backs_off(environment, monkeypatch):
     cache = environment.cache
 
     def offline_query(bridge_id, channel, account_id, sections, **kwargs):
@@ -480,10 +480,44 @@ def test_pipe_channel_failure_uses_long_retry_backoff(environment, monkeypatch):
     get(cache)
 
     failure = cache._refresh_failures[KEY + ("asset",)]
-    assert failure["retry_delay_seconds"] >= 60
-    environment.clock[0] += 30
+    assert failure["retry_delay_seconds"] == 2
+    environment.clock[0] += 1
     cache._refresh_subscriptions()
     assert cache._refresh_failures[KEY + ("asset",)]["consecutive_failures"] == 1
+    environment.clock[0] += 1
+    cache._refresh_subscriptions()
+    assert cache._refresh_failures[KEY + ("asset",)]["consecutive_failures"] == 2
+
+
+def test_pipe_channel_recovery_is_seen_on_next_short_probe(environment, monkeypatch):
+    cache = environment.cache
+    attempts = []
+
+    def query(bridge_id, channel, account_id, sections, **kwargs):
+        attempts.append(environment.clock[0])
+        if len(attempts) == 1:
+            return {
+                name: {
+                    "ok": False,
+                    "error": "QMT pipe bridge not connected",
+                    "error_code": "QMT_BRIDGE_NOT_CONNECTED",
+                }
+                for name in sections
+            }
+        return {
+            name: {"ok": True, "data": []}
+            for name in sections
+        }
+
+    monkeypatch.setattr(web, "query_account_live", query)
+    get(cache)
+    environment.clock[0] += 1
+    cache._refresh_subscriptions()
+    assert len(attempts) == 1
+    environment.clock[0] += 1
+    cache._refresh_subscriptions()
+    assert len(attempts) == 2
+    assert not cache._refresh_failures
 
 
 def test_inactive_or_disabled_accounts_stop_retrying(environment, monkeypatch):

@@ -213,21 +213,134 @@ center_runtime.worker_main(runtime)
                 process.wait(timeout=5)
 
 
+@pytest.fixture
+def startup_services(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from cfquant import center_runtime, remote_adapter
+    monkeypatch.setattr(center_runtime, 'RuntimeRpcServer', MagicMock())
+    monkeypatch.setattr(remote_adapter, 'register_runtime', lambda r: None)
+    monkeypatch.setattr(remote_adapter, 'refresh_launch_settings', lambda r: None)
+    monkeypatch.setenv('CFQUANT_REMOTE_PRESERVE_QMT', '0')
+    monkeypatch.setenv('CFQUANT_CENTER_APPLY_QMT_START_POLICY', '0')
+    runtime = MagicMock(BASE_DIR=str(tmp_path), RUNTIME_DB_DIR=str(tmp_path), MANAGEMENT_BOOT_ID='current',
+                        WEB_BOUND_HOST='127.0.0.1', _ALGO_ENGINE=None, _SUBSCRIPTION_MANAGER=None)
+    services = center_runtime.RuntimeServices(runtime)
+    try:
+        yield services
+    finally:
+        services.close()
+
+
 @pytest.mark.parametrize('preserve, explicit_policy, expected', [
-    (True, False, []), (True, True, ['apply startup policy']),
-    (False, False, ['deploy', 'refresh strategies', 'apply startup policy']),
+    (True, False, False), (True, True, True), (False, False, True),
 ])
 def test_explicit_qmt_start_policy_is_applied_without_redeploying_running_qmt(
-        monkeypatch, preserve, explicit_policy, expected):
-    from types import SimpleNamespace
-    from cfquant.center_runtime import RuntimeServices
-    calls = []
-    services = RuntimeServices.__new__(RuntimeServices)
-    services.runtime = SimpleNamespace(BASE_DIR='test',
-        auto_deploy_qmt_core_for_all_accounts=lambda **kwargs: calls.append('deploy'),
-        refresh_bound_qmt_strategies=lambda **kwargs: calls.append('refresh strategies') or [],
-        start_configured_qmt_on_web_startup=lambda: calls.append('apply startup policy'))
+        monkeypatch, startup_services, preserve, explicit_policy, expected):
+    services = startup_services
+    r = services.runtime
     monkeypatch.setenv('CFQUANT_REMOTE_PRESERVE_QMT', str(int(preserve)))
     monkeypatch.setenv('CFQUANT_CENTER_APPLY_QMT_START_POLICY', str(int(explicit_policy)))
-    services.prepare_qmt()
-    assert calls == expected
+    monkeypatch.setattr(services, '_api_ready', lambda: True)
+    services.start()
+    services._qmt_thread.join(2)
+    assert r.auto_deploy_qmt_core_for_all_accounts.call_count == int(not preserve)
+    assert r.refresh_bound_qmt_strategies.call_count == int(not preserve)
+    assert r.start_configured_qmt_on_center_startup.call_count == int(expected)
+    r.QMT_PROCESS_WATCHDOG.start.assert_called_once()
+
+
+def test_qmt_waits_for_this_workers_health_then_starts_without_blocking_api(startup_services):
+    from http.server import BaseHTTPRequestHandler
+    from cfquant.center_runtime import BoundedHTTPServer
+    services = startup_services
+    r = services.runtime
+    probes = []
+    replies = [('starting', 'current'), ('restart_required', 'current'), ('ok', 'old'), ('ok', 'current')]
+    entered, release = threading.Event(), threading.Event()
+    def launch(should_stop):
+        entered.set()
+        release.wait(5)
+    r.start_configured_qmt_on_center_startup.side_effect = launch
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, boot = replies[min(len(probes), len(replies) - 1)]
+            probes.append((self.path, r.MANAGEMENT_READY, r.CALLBACKS.start.called, entered.is_set()))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(dict(ok=True, data=dict(status=status, boot_id=boot))).encode())
+
+    with BoundedHTTPServer(('127.0.0.1', 0), Handler) as server:
+        r.WEB_BOUND_PORT = server.server_port
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            services.start()
+            assert entered.wait(4)
+            assert probes == [('/api/health', True, True, False)] * len(replies)
+            assert services._api_ready()
+            r.QMT_STRATEGY_RECOVERY.start.assert_not_called()
+            r.QMT_AUTO_LOGIN_RESTART_SCHEDULER.start.assert_not_called()
+            r.QMT_PROCESS_WATCHDOG.start.assert_not_called()
+            release.set()
+            services._qmt_thread.join(2)
+            r.start_configured_qmt_on_center_startup.assert_called_once()
+            r.QMT_STRATEGY_RECOVERY.start.assert_called_once()
+            r.QMT_AUTO_LOGIN_RESTART_SCHEDULER.start.assert_called_once()
+            r.QMT_PROCESS_WATCHDOG.start.assert_called_once()
+        finally:
+            release.set()
+            server.shutdown()
+            listener.join(2)
+
+
+def test_headless_center_starts_saved_binding_without_batch_or_browser(startup_services, monkeypatch, tmp_path, request):
+    from cfquant.center_runtime import BoundedHTTPServer
+    monkeypatch.setenv('CFQUANT_RUNTIME_DIR', str(tmp_path / 'runtime'))
+    monkeypatch.setenv('CFQUANT_LOG_DIR', str(tmp_path / 'log'))
+    monkeypatch.setenv('CFQUANT_WEB_ENABLED', '0')
+    monkeypatch.setenv('CFQUANT_QMT_AUTO_START', 'saved')
+    from cfquant import runtime_services as runtime
+    if runtime._LOG_FP and tmp_path in Path(runtime.LOG_FILE).parents:
+        request.session.addfinalizer(runtime._LOG_FP.close)
+    services = startup_services
+    r = services.runtime
+    monkeypatch.setattr(runtime, 'safe_print', r.safe_print)
+    config = runtime.WebRuntimeConfig(str(tmp_path / 'web.json'), str(tmp_path / 'settings.db'))
+    config._data['account_configs'] = {
+        'test': dict(account_id='1001', account_type='STOCK', enabled=True,
+                     qmt_dir=str(tmp_path / 'qmt' / 'bin.x64'), qmt_auto_login={'enabled': True})}
+    monkeypatch.setattr(runtime, 'WEB_CONFIG', config)
+    monkeypatch.setattr(runtime, 'CENTER_SERVICES', None)
+    monkeypatch.setattr(runtime, 'management_version_state', lambda: dict(
+        restart_required=False, running_core_version='test', installed_core_version='test'))
+    monkeypatch.setattr(runtime.PIPE_HUB, '_read_status_file', lambda: {})
+    r.MANAGEMENT_BOOT_ID = runtime.MANAGEMENT_BOOT_ID
+    r.start_configured_qmt_on_center_startup = runtime.start_configured_qmt_on_center_startup
+    launches = []
+    def launch(row, settings, **kwargs):
+        launches.append((row['account_id'], threading.current_thread()))
+        return dict(started=True, account_id=row['account_id'])
+    monkeypatch.setattr(runtime, 'qmt_auto_login_apply_for_account', launch)
+    with BoundedHTTPServer(('127.0.0.1', 0), runtime.CfquantWebHandler) as server:
+        r.WEB_BOUND_PORT = server.server_port
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            services.start()
+            services._qmt_thread.join(4)
+            assert launches == [('1001', services._qmt_thread)]
+        finally:
+            server.shutdown()
+            listener.join(2)
+
+
+def test_shutdown_cancels_pending_qmt_startup(startup_services, monkeypatch):
+    services = startup_services
+    waiting = threading.Event()
+    monkeypatch.setattr(services, '_api_ready', lambda: waiting.set() or False)
+    services.start()
+    assert waiting.wait(2)
+    services.close()
+    assert not services._qmt_thread.is_alive()
+    services.runtime.start_configured_qmt_on_center_startup.assert_not_called()
+    services.runtime.QMT_PROCESS_WATCHDOG.start.assert_not_called()

@@ -46,34 +46,17 @@ FRIDA_VERSION = '17.16.4'
     assert not check["ok"] and "17.16.4" in check["error"]
 
 
-@pytest.mark.parametrize("pip_exit", [0, 1])
-def test_launcher_repairs_frida_when_project_version_already_matches(monkeypatch, tmp_path, pip_exit):
+@pytest.mark.parametrize("version", ["17.16.4", "17.25.0"])
+def test_launcher_keeps_installed_frida(monkeypatch, tmp_path, version):
     from cfquant import _editable_install as installer
     monkeypatch.setattr(installer, "_probe_pip_version", lambda *a, **kw:
                         {"ok": True, "compatible": True, "version": "25.0.1"})
     (tmp_path / "pyproject.toml").write_text('[project]\nversion="0.2.59"', encoding="utf-8")
     monkeypatch.setattr(installer, "installed_package_version", lambda *a: "0.2.59")
     monkeypatch.setattr(installer, "report_startup_dependencies", lambda *a: {
-        "supported": True, "packages": {"frida": "17.25.0"}})
-    calls = []
-    def run(command, **kwargs):
-        calls.append((command, kwargs))
-        return subprocess.CompletedProcess(command, pip_exit)
-    monkeypatch.setattr(installer.subprocess, "run", run)
-    assert installer.ensure_cfquant_installed(tmp_path, "C:/env/python.exe") == 0
-    command, kwargs = calls[0]
-    assert command[:3] == ["C:/env/python.exe", "-m", "pip"]
-    assert "frida==17.16.4" in command
-    assert kwargs["timeout"] == 120
-    assert len(calls) == 1
-
-
-def test_compatible_startup_does_not_reinstall_frida(monkeypatch):
-    from cfquant import _editable_install as installer
-    monkeypatch.setattr(installer, "report_startup_dependencies", lambda *a: {
-        "supported": True, "packages": {"frida": "17.16.4"}})
+        "supported": True, "packages": {"frida": version}})
     monkeypatch.setattr(installer.subprocess, "run", lambda *a, **kw: pytest.fail("unneeded installation"))
-    installer.reconcile_startup_frida(".", "python")
+    assert installer.ensure_cfquant_installed(tmp_path, "C:/env/python.exe") == 0
 
 
 def test_dependency_probe_reports_loaded_modules_and_versions(monkeypatch):

@@ -6,6 +6,7 @@ import socket
 from pathlib import Path
 import threading
 import time
+from http.client import HTTPConnection, HTTPException
 from http.server import ThreadingHTTPServer
 
 from .center_services import RuntimeRpcServer, runtime_root, write_runtime_json
@@ -75,6 +76,8 @@ class RuntimeServices:
         self.runtime = runtime
         self.started = []
         self.rpc = RuntimeRpcServer(self.dispatch)
+        self._qmt_stop = threading.Event()
+        self._qmt_thread = None
 
     def dispatch(self, action, params):
         if action == 'cfquant.notify.send':
@@ -103,7 +106,7 @@ class RuntimeServices:
         r = self.runtime
         r.report_startup_dependencies()
         # The parent A process owns its TCP endpoint before spawning this worker.
-        self.prepare_qmt()
+        apply_qmt_policy = self.prepare_qmt()
         r.TRADING_MONITOR.restore()
         r.MONITOR_NOTIFICATIONS.restore()
         r.internal_api_key()
@@ -114,9 +117,7 @@ class RuntimeServices:
         for component in (r.STATUS_MONITOR, r.MONITOR_NOTIFICATIONS):
             self._start(component)
         r.QMT_STRATEGIES.reconcile(r.WEB_CONFIG.account_configs())
-        for component in (r.QMT_STRATEGIES, r.QMT_STRATEGY_RECOVERY,
-                          r.QMT_AUTO_LOGIN_RESTART_SCHEDULER, r.QMT_PROCESS_WATCHDOG,
-                          r.ACCOUNT_CACHE, r.CALLBACKS, r.QUOTES, r.LOG_CLEANUP):
+        for component in (r.QMT_STRATEGIES, r.ACCOUNT_CACHE, r.CALLBACKS, r.QUOTES, r.LOG_CLEANUP):
             self._start(component)
         if os.path.isfile(os.path.join(r.RUNTIME_DB_DIR, 'algorithm_tasks.sqlite3')):
             r.algorithm_engine()
@@ -129,6 +130,10 @@ class RuntimeServices:
         except Exception as error:
             r.safe_print('center remote management unavailable: %s' % error)
         r.MANAGEMENT_READY = True
+        # One job per worker, independent of browser use and listener reloads.
+        self._qmt_thread = threading.Thread(target=self._start_qmt_after_health,
+                                            args=(apply_qmt_policy,), name='cfquant-qmt-startup', daemon=True)
+        self._qmt_thread.start()
 
     def prepare_qmt(self):
         r = self.runtime
@@ -139,12 +144,55 @@ class RuntimeServices:
             for result in r.refresh_bound_qmt_strategies(force=True):
                 if result.get('error'):
                     r.safe_print('center strategy refresh failed: %s' % result['error'])
-        if not preserve or apply_policy:
-            r.start_configured_qmt_on_web_startup()
+        return not preserve or apply_policy
+
+    def _api_ready(self):
+        from .cli import _web_probe_host
+        r = self.runtime
+        connection = HTTPConnection(_web_probe_host(r.WEB_BOUND_HOST), r.WEB_BOUND_PORT, timeout=1)
+        try:
+            connection.request('GET', '/api/health')
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            payload = json.loads(response.read(65536).decode('utf-8'))
+            data = payload.get('data') if isinstance(payload, dict) else None
+            return (isinstance(data, dict) and payload.get('ok') is True and data.get('status') == 'ok'
+                    and data.get('boot_id') == r.MANAGEMENT_BOOT_ID)
+        except (OSError, HTTPException, ValueError):
+            return False
+        finally:
+            connection.close()
+
+    def _qmt_start_cancelled(self):
+        return self._qmt_stop.is_set() or not self.runtime.MANAGEMENT_READY
+
+    def _start_qmt_after_health(self, apply_policy):
+        r = self.runtime
+        while not self._qmt_start_cancelled():
+            if self._api_ready():
+                break
+            self._qmt_stop.wait(.5)
+        if self._qmt_start_cancelled():
+            return
+        if apply_policy:
+            r.safe_print('cfquant center health check passed, applying QMT startup policy')
+            try:
+                r.start_configured_qmt_on_center_startup(should_stop=self._qmt_start_cancelled)
+            except Exception as error:
+                r.safe_print('cfquant QMT startup failed: %s' % error)
+        # Recovery jobs can also launch terminals. Do not race the initial pass.
+        for component in (r.QMT_STRATEGY_RECOVERY, r.QMT_AUTO_LOGIN_RESTART_SCHEDULER, r.QMT_PROCESS_WATCHDOG):
+            if self._qmt_start_cancelled():
+                return
+            self._start(component)
 
     def close(self):
         r = self.runtime
         r.MANAGEMENT_READY = False
+        self._qmt_stop.set()
+        if self._qmt_thread and self._qmt_thread.is_alive():
+            self._qmt_thread.join(timeout=2)
         for component in reversed(self.started):
             try:
                 component.close()

@@ -96,7 +96,10 @@ class _Connection:
                     self.owner._set_demand(meta)
                 elif meta.get('op') == 'message':
                     try:
-                        self.owner.Q.put_nowait(decode(meta.get('encoding'), body))
+                        payload = decode(meta.get('encoding'), body)
+                        handler = self.owner.probe_handler
+                        if not handler or not handler(payload):
+                            self.owner.Q.put_nowait(payload)
                     except queue.Full:
                         raise BufferError('TCP receive backlog exceeded frame limit (max_frames=%s)'
                                           % self.owner.Q.maxsize)
@@ -139,6 +142,7 @@ class SocketTransport:
         self.connect_timeout, self.max_bytes = float(connect_timeout), int(max_bytes)
         self.max_frames = transport_frame_limit('CFQUANT_SOCKET_MAX_FRAMES', max_frames)
         self.Q = ReceiveQueue(max_bytes, max_frames=self.max_frames)
+        self.probe_handler = None
         self.txg_dict = {}
         self.run_on = True
         self.tx_running = False

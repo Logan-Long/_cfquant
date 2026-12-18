@@ -47,8 +47,23 @@
       <details class="monitor-definitions"><summary>指标口径与采集范围</summary><p>委托笔数按业务日期、部署、账号类型、账号、证券和委托号去重；成交笔数按成交编号去重。缺少编号时可能无法可靠去重，缺少日期时使用北京时间采集日期。</p><p>成交率 = 至少部分成交的委托笔数 ÷ 委托笔数。撤单率 = 实际撤成（含部撤）委托数 ÷ 委托笔数；报撤比 = 委托笔数 ÷ 撤成笔数。分母为零显示 —。撤单请求按 RPC 请求次数统计，批量调用计一次。</p><p>异常记录包含废单回报、委托/撤单错误及请求失败，同一业务单可能有多条异常记录。这里提供观测与留痕，不增加自动拦单规则。</p><p>开启监控后，服务运行期间持续采集，不依赖页面打开；「自动刷新」仅控制页面更新。仅包含本服务收到的回调和探测；关闭监控或停机期间不会自动补齐，历史查询单次最多 31 天。当前采集不等同于券商全量对账。</p><p id="monitorStorage"></p></details>
     </section>
     <section id="monitorRuntimePanel" class="monitor-tab-panel" role="tabpanel" aria-labelledby="monitorTabRuntime" hidden>
+      <section class="panel monitor-load" aria-labelledby="monitorLoadTitle">
+        <div class="panel-head"><h3 id="monitorLoadTitle">通道负载</h3><span id="monitorLoadStatus" class="metric-note" role="status">等待实时快照</span></div>
+        <div id="monitorLoadStats"></div>
+        <details id="monitorLoadDetails">
+          <summary>请求队列、客户端排行与管道心跳</summary>
+          <p class="monitor-note" id="monitorLoadWait"></p>
+          <div id="monitorLoadQueues" class="monitor-table-wrap"></div>
+          <h4>活跃客户端 · 前 10 名</h4>
+          <div id="monitorLoadClients" class="monitor-table-wrap"></div>
+          <h4>QMT 管道</h4>
+          <div id="monitorLoadChannels" class="monitor-table-wrap"></div>
+          <p class="monitor-note">中心 RPC 按最近 5 个完整秒统计，包含内部请求。PID 由客户端上报。发送占用取单连接帧数与字节数占比的最高值。重连次数从中心启动起累计。</p>
+        </details>
+      </section>
       <section class="panel"><div class="panel-head"><h3>QMT 运行实例</h3><span class="metric-note">点击查看分钟时序</span></div><p class="monitor-note">运行时序全天按分钟保存，交易时段和休市时段都可用于判断 QMT 进程、桥接和通道是否健康。左侧选择实例，右侧查看运行状态与缓冲占用；分钟时序默认显示最近 24 小时。</p><div class="monitor-runtime-workspace"><nav id="monitorRuntimeTargets" class="monitor-runtime-targets" aria-label="运行实例"></nav><div id="monitorRuntimeSelected" class="monitor-runtime-selected"><div class="panel-head"><h3 id="monitorSelectedTitle">实例详情</h3><button id="monitorSelectedHistory" type="button">查看分钟时序</button></div><div id="monitorPerformance"></div></div></div></section>
-      <dialog id="monitorRuntimeDetail" class="panel monitor-runtime-dialog monitor-runtime-detail" aria-labelledby="monitorRuntimeDetailTitle"><div class="panel-head"><h3 id="monitorRuntimeDetailTitle">QMT 时序详情</h3><div class="panel-actions"><button id="monitorRuntimeCleanup" type="button">清理过期时序</button><button id="monitorRuntimeClearAll" type="button">清空全部时序</button><button id="monitorRuntimeDetailClose" type="button">关闭详情</button></div></div><p id="monitorRuntimeDetailNote" class="monitor-note"></p><div id="monitorRuntimeMetricCards" class="monitor-runtime-metric-cards" aria-label="运行时序指标摘要"></div><div class="monitor-runtime-chart-toolbar"><label>历史范围<select id="monitorRuntimeRange" aria-label="运行时序历史范围"><option value="all" selected>全部历史</option><option value="selected">当前查询</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="90">最近 90 天</option><option value="365">最近 1 年</option></select></label><button id="monitorRuntimeReload" type="button">刷新时序</button></div><div id="monitorRuntimeCharts" class="monitor-runtime-chart-grid" aria-label="运行时序图表"></div><div class="monitor-table-wrap"><table><thead><tr><th>采样时间</th><th>进程</th><th>CPU</th><th>内存</th><th>回调</th><th>行情回调</th><th>行情分发</th><th>请求</th></tr></thead><tbody id="monitorRuntimeSamples"></tbody></table></div></dialog>
+      <dialog id="monitorRuntimeDetail" class="panel monitor-runtime-dialog monitor-runtime-detail" aria-labelledby="monitorRuntimeDetailTitle"><div class="panel-head"><h3 id="monitorRuntimeDetailTitle">QMT 时序详情</h3><button id="monitorRuntimeDetailClose" type="button">关闭详情</button></div>
+        <div id="monitorRuntimeScroll" tabindex="0" role="region" aria-label="分钟时序内容"><p id="monitorRuntimeDetailNote" class="monitor-note"></p><div id="monitorRuntimeMetricCards" class="monitor-runtime-metric-cards" aria-label="运行时序指标摘要"></div><div class="monitor-runtime-chart-toolbar"><label>历史范围<select id="monitorRuntimeRange" aria-label="运行时序历史范围"><option value="all" selected>全部历史</option><option value="selected">当前查询</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="90">最近 90 天</option><option value="365">最近 1 年</option></select></label><button id="monitorRuntimeReload" type="button">刷新时序</button><button id="monitorRuntimeCleanup" type="button">清理过期时序</button><button id="monitorRuntimeClearAll" type="button">清空全部时序</button></div><div id="monitorRuntimeCharts" class="monitor-runtime-chart-grid" aria-label="运行时序图表"></div><div class="monitor-table-wrap"><table><thead><tr><th>采样时间</th><th>进程</th><th>CPU</th><th>内存</th><th>回调</th><th>行情回调</th><th>行情分发</th><th>请求</th></tr></thead><tbody id="monitorRuntimeSamples"></tbody></table></div></div></dialog>
       <section class="panel monitor-performance"><div class="panel-head"><h3>cfquant 处理效率与 QMT 资源</h3><span class="metric-note">按部署 / 运行实例采样</span></div>
         <p id="monitorPerformanceNote" class="monitor-note"></p>
         <details class="monitor-definitions"><summary>运行指标口径</summary><p>累计值从 QMT 桥接实例启动时开始；速率由相邻两次有效采样计算，首次采样显示 —。这些指标属于整个桥接实例，不按上方交易账号筛选。QMT 数据回调合计包含交易回调和原生行情回调，不含定时器；全推由多个用户共享时仅计一次。</p><p>行情分发统计交给发送层的批次，多订阅者可能形成多批；不代表用户已收到。无人订阅时，行情回调可继续增长而分发为零。请求耗时包含 QMT 端排队与处理，不含 Web 网络往返；状态/存活探测不计入请求完成数。</p><p>CPU 为本机 QMT 进程占整机逻辑处理器容量的比例，内存为驻留内存 RSS；同 PID 的查询和交易通道共享资源，不能重复相加。历史查询展示所选日期内最后一次采样。</p></details>
@@ -56,6 +71,60 @@
 
     </section>`;
   const $ = id => document.getElementById(id);
+  let loadBusy = false;
+  function renderLoad(data) {
+    const status = $('monitorLoadStatus');
+    status.classList.toggle('monitor-error-text', !data.available || data.stale);
+    $('monitorLoadDetails').hidden = !data.available;
+    if (!data.available) {
+      status.textContent = '暂无有效快照，请检查中心服务和版本';
+      $('monitorLoadStats').replaceChildren();
+      return;
+    }
+    const {traffic, queues} = data;
+    const rate = key => n((traffic.counts[key] || 0) / traffic.window_seconds, 2);
+    const wait = key => Object.values(queues).reduce((sum, q) => sum + (q.queued_by_group?.[key] || 0), 0);
+    const backlog = key => '排队 ' + n(wait(key)) + ' · 待回包 ' + n(data.waiting[key] || 0);
+    const pressure = Math.max(data.pipe_pressure, data.tcp_pressure);
+    status.textContent = (data.stale ? '快照已过期' : '实时 · 全部实例') + ' · ' + stamp(data.sampled_at);
+    const stats = [
+      ['活跃客户端', n(traffic.active_clients) + (traffic.omitted ? '+' : ''), 'TCP 连接 ' + n(data.tcp_clients)],
+      ['行情请求 / 秒', rate('market'), backlog('market')],
+      ['账户查询 / 秒', rate('account'), backlog('account')],
+      ['交易请求 / 秒', rate('trade'), backlog('trade')],
+      ['最长排队', n(data.max_wait_ms, 1) + ' ms', '管道未完成 ' + n(data.pending)],
+      ['发送占用', percent(pressure), 'TCP ' + percent(data.tcp_pressure) + ' · 管道 ' + percent(data.pipe_pressure), pressure >= .8]
+    ];
+    $('monitorLoadStats').innerHTML = stats.map(([label,value,note,warn]) =>
+      `<div class="monitor-stat${warn ? ' has-issues' : ''}"><span>${label}</span><strong>${value}</strong><small>${note}</small></div>`).join('');
+    function table(id, headings, rows, empty) {
+      $(id).innerHTML = '<table><thead><tr>' + headings.map(x => '<th>' + e(x) + '</th>').join('') +
+        '</tr></thead><tbody>' + (rows.map(row => '<tr>' + row.map(x => '<td>' + e(x) + '</td>').join('') + '</tr>').join('') ||
+        `<tr><td class="monitor-empty" colspan="${headings.length}">${e(empty)}</td></tr>`) + '</tbody></table>';
+    }
+    const names = {requests:'查询', trade_requests:'交易', control_requests:'控制'};
+    $('monitorLoadWait').textContent = '管道最长等待发送 ' + n(data.send_wait_ms, 1) + ' ms · 最长等待回包 ' + n(data.reply_wait_ms, 1) + ' ms';
+    table('monitorLoadQueues', ['队列','排队 / 容量','处理 / 线程','最长排队','累计拒绝'], Object.entries(queues).map(([key,q]) =>
+      [names[key], n(q.queued_requests) + ' / ' + n(q.max_pending), n(q.running_requests) + ' / ' + n(q.workers),
+       n(q.oldest_age_ms, 1) + ' ms', n(q.rejected_requests)]));
+    table('monitorLoadClients', ['客户端','PID','请求数','每秒请求','最频繁接口','接口次数'], traffic.top.map(row =>
+      [row.client, row.pid ?? '—', n(row.count), n(row.count / traffic.window_seconds, 2), row.action, n(row.action_count)]), '最近 5 秒没有请求');
+    if (traffic.omitted) $('monitorLoadClients').insertAdjacentHTML('beforeend', '<p class="monitor-note">另有 ' + n(traffic.omitted) + ' 次请求只计入总量。</p>');
+    const states = {ready:'在线', offline:'离线', degraded:'连接不完整', stale:'心跳过期'};
+    table('monitorLoadChannels', ['通道','QMT PID','状态','最近心跳','重连次数'], data.channels.map(row =>
+      [row.channel, row.pid || '—', states[row.status] || '未知', stamp(row.last_heartbeat), n(row.reconnects)]), '暂无管道记录');
+  }
+  async function refreshLoad() {
+    if (loadBusy || $('monitorRuntimePanel').hidden || document.hidden ||
+        document.body.dataset.view !== 'monitor' || $('monitorRuntimeDetail').open) return;
+    loadBusy = true;
+    try {
+      renderLoad(await api('/api/monitor/channel-load', {signal: AbortSignal.timeout(5000)}));
+    } catch (error) {
+      $('monitorLoadStatus').classList.add('monitor-error-text');
+      $('monitorLoadStatus').textContent = '实时负载未更新 · ' + error.message;
+    } finally { loadBusy = false; }
+  }
   $('monitorRuntimeRange').insertAdjacentHTML('afterbegin', '<option value="minutes:5">最近 5 分钟</option><option value="minutes:30">最近 30 分钟</option><option value="minutes:60">最近 60 分钟（1 小时）</option><option value="minutes:120">最近 120 分钟（2 小时）</option><option value="minutes:360">最近 6 小时</option><option value="minutes:1440">最近 24 小时</option><option value="minutes:custom">自定义最近 N 分钟</option>');
   $('monitorRuntimeRange').value = 'minutes:1440';
   $('monitorRuntimeRange').closest('label').insertAdjacentHTML('afterend', '<label id="monitorRuntimeMinutesLabel" hidden>最近分钟数<input id="monitorRuntimeMinutes" type="number" min="1" max="5256000" step="1" inputmode="numeric" value="60" aria-label="运行时序最近分钟数"></label>');
@@ -104,6 +173,7 @@
       panel.hidden = !active;
       if (active && focus) button.focus();
     });
+    if (runtime) refreshLoad();
   }
   monitorTabs.forEach(({button}) => {
     button.addEventListener('click', () => setMonitorTab(button.id === 'monitorTabRuntime' ? 'runtime' : 'trading'));
@@ -569,7 +639,10 @@
         if(Math.abs(delta)>0) { range=clampRange(range[0]+delta,range[1]+delta); chartWindows.set(key,range); draw(); }
       });
       svg.addEventListener('pointercancel',()=>{drag=null;});
-      svg.addEventListener('wheel',event=>{event.preventDefault();zoom(event.deltaY<0?.8:1.25,ratioAt(event.clientX));},{passive:false});
+      svg.addEventListener('wheel',event=>{
+        if (svg.closest('#monitorRuntimeScroll') && !event.ctrlKey && !event.metaKey) return;
+        event.preventDefault();zoom(event.deltaY<0?.8:1.25,ratioAt(event.clientX));
+      },{passive:false});
       svg.addEventListener('dblclick',reset);
       svg.addEventListener('focus',()=>show(hoverIndex)); svg.addEventListener('blur',hide);
       svg.addEventListener('keydown',event=>{
@@ -621,7 +694,7 @@
     });
   }
   function renderRuntimeDetail(data, title, preserveView = false) {
-    const detail = $('monitorRuntimeDetail'), table = $('monitorRuntimeSamples').closest('.monitor-table-wrap');
+    const detail = $('monitorRuntimeScroll'), table = $('monitorRuntimeSamples').closest('.monitor-table-wrap');
     const scrollTop = detail.scrollTop, tableTop = table.scrollTop, tableLeft = table.scrollLeft;
     const anchor = preserveView ? runtimeDetailData?.samples?.[(runtimeDetailPage - 1) * runtimePageSize]?.sampled_at : null;
     runtimeDetailData = data || {samples: []};
@@ -711,7 +784,11 @@
     runtimeDetailTitle = title;
     if (!automatic) clearRuntimeDetail();
     $('monitorRuntimeDetailTitle').textContent = title + ' · 分钟时序';
-    if (!$('monitorRuntimeDetail').open) $('monitorRuntimeDetail').showModal();
+    if (!$('monitorRuntimeDetail').open) {
+      $('monitorRuntimeDetail').showModal();
+      $('monitorRuntimeScroll').scrollTop = 0;
+      $('monitorRuntimeDetailClose').focus({preventScroll:true});
+    }
     if (!automatic) $('monitorRuntimeDetailNote').textContent = '正在读取分钟时序…';
     $('monitorRuntimeRefreshStatus').textContent = '正在刷新…';
     $('monitorRuntimeDetail').setAttribute('aria-busy', 'true');
@@ -833,6 +910,7 @@
   }
   async function refresh() {
     if (document.body.dataset.view !== 'monitor' || document.hidden || $('monitorRuntimeDetail').open) return;
+    refreshLoad();
     if (busy) { rerun = true; return; }
     applied ||= filters();
     if (followToday && applied.start !== today()) {
@@ -868,7 +946,10 @@
     scheduleRuntime();
     if (document.body.dataset.view === 'monitor' && !document.hidden) {
       refresh();
-      if ($('monitorAuto').checked) timer = setInterval(() => { if (applied?.end >= today()) refresh(); }, 5000);
+      if ($('monitorAuto').checked) timer = setInterval(() => {
+        if (applied?.end >= today()) refresh();
+        else refreshLoad();
+      }, 5000);
     }
   }
   form.addEventListener('submit', event => {
@@ -909,11 +990,21 @@
       <label class="monitor-notification-field"><span>\u63a8\u9001\u65f6\u95f4\u7b56\u7565</span><select id="monitorNotificationScheduleMode"><option value="always">\u59cb\u7ec8\u5141\u8bb8</option><option value="trading_days">\u4ea4\u6613\u65e5</option><option value="trading_hours">\u4ea4\u6613\u65e5\u4ea4\u6613\u65f6\u95f4</option><option value="custom">\u81ea\u5b9a\u4e49\u661f\u671f\u548c\u65f6\u95f4\u6bb5</option></select></label>
       <div id="monitorNotificationCustomSchedule"><span class="monitor-notification-caption" >\u661f\u671f\uff080=\u5468\u4e00\uff09</span><div id="monitorNotificationWeekdays" class="monitor-notification-weekdays"></div><label class="monitor-notification-field"><span>\u65f6\u95f4\u6bb5\uff08\u6bcf\u884c HH:MM-HH:MM\uff09</span><textarea id="monitorNotificationWindows" rows="3" placeholder="09:00-11:30\n13:00-15:00"></textarea></label></div>
     </fieldset>
+    <details class="monitor-notification-fieldset"><summary>发送历史（本次运行最近 100 条）</summary>
+      <button type="button" id="monitorHistoryRefresh">刷新记录</button>
+      <div id="monitorHistory" aria-live="polite"></div>
+    </details>
     <p id="monitorNotificationError" class="monitor-error-text" role="alert" hidden></p>
     <div class="monitor-dialog-actions"><button id="monitorNotificationClose" type="button">\u5173\u95ed</button><button id="monitorNotificationTest" type="button">\u53d1\u9001\u6d4b\u8bd5</button><button id="monitorNotificationSave" type="submit" class="primary">\u4fdd\u5b58</button></div>
   </form>`;
   document.body.append(notificationDialog);
+  $('monitorNotificationEvents').insertAdjacentHTML('afterend', `<div class="monitor-notification-grid">
+    <label class="monitor-notification-field">首次连接超时（秒）<input id="monitorStartupSeconds" type="number" required min="1" max="86400"></label>
+    <label class="monitor-notification-field">连续查询失败（次）<input id="monitorFailureCount" type="number" required min="1" max="100"></label>
+  </div>`);
+  $('monitorNotificationTest').textContent = '测试已保存渠道';
   const notificationEvents = {
+    startup_timeout: 'QMT 启动超时', account_failure: '账户查询连续失败', account_recovery: '账户查询恢复',
     order: '\u59d4\u6258\u56de\u62a5', trade: '\u6210\u4ea4\u56de\u62a5', order_error: '\u59d4\u6258\u5f02\u5e38', cancel_error: '\u64a4\u5355\u5f02\u5e38',
     qmt_reconnect: 'QMT \u91cd\u8fde', qmt_restart: 'QMT \u91cd\u542f', qmt_unresponsive: 'QMT \u65e0\u54cd\u5e94',
     system_error: '\u7cfb\u7edf\u5f02\u5e38', heartbeat: '\u7cfb\u7edf\u5fc3\u8df3',
@@ -943,12 +1034,29 @@
     list.forEach((row, index) => {
       const root = $('monitorNotificationWebhooks').querySelector(`[data-webhook-index="${index}"]`);
       if (!root) return;
-      root.querySelector('[data-webhook-type]').value = row.type || 'generic';
+      const type = root.querySelector('[data-webhook-type]');
+      type.add(new Option('外部心跳接收器（仅心跳）', 'watchdog'));
+      type.value = row.type || 'generic';
+      root.querySelector('[data-webhook-url]').value = row.draftUrl || '';
+      root.querySelector('[data-webhook-secret]').value = row.draftSecret || '';
       root.querySelector('[data-webhook-enabled]').checked = row.enabled !== false;
       root.querySelector('[data-webhook-remove]').addEventListener('click', () => root.remove());
     });
   };
+  const renderHistory = value => {
+    const rows = value.history || [];
+    $('monitorHistory').innerHTML = rows.map(row => `<div class="monitor-delivery">
+      <time>${new Date(row.at * 1000).toLocaleString('zh-CN', {hour12:false})}</time>
+      <span>${e(notificationEvents[row.event] || '测试')}${row.duration_seconds == null ? '' : ` · ${Number(row.duration_seconds)} 秒`}</span>
+      <span>${e(row.channel)}</span><strong class="${row.ok ? '' : 'monitor-error-text'}">${row.ok ? '成功' : `失败 · ${e(row.error)}`}</strong>
+    </div>`).join('') || '暂无发送记录';
+  };
+  const refreshHistory = async () => renderHistory(await api('/api/monitor/notifications', {signal: AbortSignal.timeout(15000)}));
+  $('monitorHistoryRefresh').onclick = () => refreshHistory().catch(error => notificationError(error.message));
   const renderNotification = value => {
+    renderHistory(value);
+    $('monitorStartupSeconds').value = value.startup_seconds ?? 60;
+    $('monitorFailureCount').value = value.failure_count ?? 3;
     notificationValue = value || {};
     $('monitorNotificationEnabled').checked = !!value.enabled;
     const selected = new Set(value.event_types || Object.keys(notificationEvents));
@@ -988,6 +1096,7 @@
     const mode = $('monitorNotificationScheduleMode').value;
     return {
       enabled: $('monitorNotificationEnabled').checked, event_types: events,
+      startup_seconds: Number($('monitorStartupSeconds').value), failure_count: Number($('monitorFailureCount').value),
       dedup_seconds: Number($('monitorNotificationDedup').value || 0),
       email: {enabled: $('monitorNotificationEmailEnabled').checked, host: $('monitorNotificationEmailHost').value.trim(), port: Number($('monitorNotificationEmailPort').value || 465), username: $('monitorNotificationEmailUser').value.trim(), password: $('monitorNotificationEmailPassword').value, from: $('monitorNotificationEmailFrom').value.trim(), to: emailTo, use_ssl: $('monitorNotificationEmailSSL').checked, use_tls: $('monitorNotificationEmailTLS').checked},
       webhooks,
@@ -1001,8 +1110,10 @@
   };
   $('monitorNotificationScheduleMode').addEventListener('change', event => { $('monitorNotificationCustomSchedule').hidden = ['always','trading_days'].includes(event.target.value); });
   $('monitorNotificationAddWebhook').addEventListener('click', () => {
-    const rows = [...$('monitorNotificationWebhooks').querySelectorAll('.monitor-notification-webhook')].map(row => ({id: row.dataset.webhookId, name: row.querySelector('[data-webhook-name]').value, type: row.querySelector('[data-webhook-type]').value, enabled: row.querySelector('[data-webhook-enabled]').checked}));
-    rows.push({name: `webhook-${rows.length + 1}`, type: 'generic', enabled: true});
+    const rows = notificationPayload().webhooks.map(row => ({
+      ...notificationValue?.webhooks?.find(saved => saved.id === row.id), ...row, draftUrl: row.url, draftSecret: row.secret,
+    }));
+    rows.push({id: `hook-${Date.now()}`, name: `webhook-${rows.length + 1}`, type: 'generic', enabled: true});
     renderNotificationWebhooks(rows);
   });
   $('monitorNotificationClose').addEventListener('click', () => { if (!notificationSaving) notificationDialog.close(); });
@@ -1013,13 +1124,21 @@
   });
   $('monitorNotificationForm').addEventListener('submit', async event => {
     event.preventDefault(); if (notificationSaving) return; notificationError(''); notificationBusy(true);
-    try { renderNotification(await api('/api/monitor/notifications', {method:'POST', body: JSON.stringify(notificationPayload()), signal: AbortSignal.timeout(20000)})); notificationDialog.close(); }
+    try {
+      const payload = notificationPayload();
+      if (payload.enabled && payload.webhooks.some(row => row.enabled && row.type === 'watchdog') &&
+          (!payload.heartbeat.enabled || payload.schedule.mode !== 'always')) throw new Error('外部心跳接收器需要开启定时心跳，推送时间选择“始终允许”。');
+      renderNotification(await api('/api/monitor/notifications', {method:'POST', body: JSON.stringify(payload), signal: AbortSignal.timeout(20000)})); notificationDialog.close();
+    }
     catch (error) { notificationError(`\u901a\u77e5\u914d\u7f6e\u4fdd\u5b58\u5931\u8d25\uff1a${error.message}`); } finally { notificationBusy(false); }
   });
   $('monitorNotificationTest').addEventListener('click', async () => {
     if (notificationSaving) return; notificationError(''); notificationBusy(true);
     try { const result = await api('/api/monitor/notifications/test', {method:'POST', body:'{}', signal: AbortSignal.timeout(30000)}); notificationError(`\u6d4b\u8bd5\u5b8c\u6210\uff1a\u6210\u529f ${result.sent || 0}\uff0c\u5931\u8d25 ${result.failed || 0}${result.errors?.length ? `\uff1b${result.errors.join('\uff1b')}` : ''}`); }
-    catch (error) { notificationError(`\u6d4b\u8bd5\u53d1\u9001\u5931\u8d25\uff1a${error.message}`); } finally { notificationBusy(false); }
+    catch (error) { notificationError(`测试发送失败：${error.message}`); } finally {
+      notificationBusy(false);
+      refreshHistory().catch(() => {});
+    }
   });
   schedule();
 })();

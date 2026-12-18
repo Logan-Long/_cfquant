@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>cfquant 控制台</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="stylesheet" href="/styles.css?v=0.2.97">
+  <link rel="stylesheet" href="/styles.css?v=0.2.99_load">
+  <link rel="stylesheet" href="/algorithm-trading.css?v=20261216">
   <link rel="stylesheet" href="/settings.css?v=settings_20261204_01">
 </head>
 <body>
@@ -328,6 +329,10 @@
               <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16m-4-4 4 4-4 4M20 17H4m4-4-4 4 4 4"/></svg>
               <span>交易下单</span>
             </button>
+            <button type="button" class="nav-item" data-view="algorithms">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16v5M16 14v7M20 10v11M22 3l-8.646 8.646a.5.5 0 0 1-.708 0L9.354 8.354a.5.5 0 0 0-.708 0L2 15M4 18v3M8 14v7"/></svg>
+              <span>算法交易</span>
+            </button>
             <button type="button" class="nav-item" data-view="orders">
               <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h3"/></svg>
               <span>委托查询</span>
@@ -457,6 +462,7 @@
         </section>
 
         <section class="grid">
+          <section id="algorithmTrading" class="span-12 view-panel view-algorithms hidden" aria-label="算法交易"></section>
           <section id="tradingMonitor" class="span-12 view-panel view-monitor hidden" aria-label="交易监控"></section>
           <div class="panel span-12 view-panel view-overview home-intro-panel">
             <div class="home-intro">
@@ -1046,6 +1052,9 @@
                   </button>
                 </div>
                 <div class="settings-menu-group"><h3>维护与更新</h3>
+                  <button class="settings-menu-item" type="button" data-settings-tab="boot-start" aria-controls="settings-boot-start">
+                    <strong>开机自启动</strong><span>Windows 后台服务</span>
+                  </button>
                   <button class="settings-menu-item" type="button" data-settings-tab="update" aria-controls="settings-update">
                     <strong>系统更新</strong><span>版本更新与回退</span>
                   </button>
@@ -1368,6 +1377,20 @@
                   </form>
                   <p id="logFileStatus" class="metric-note" role="status" aria-live="polite"></p>
                   <pre id="logFileContent" class="settings-log-content"></pre>
+                </div>
+              </section>
+              <section id="settings-boot-start" class="settings-section" data-settings-tab="boot-start" aria-labelledby="settings-title-boot-start" hidden>
+                <div class="settings-section-head settings-page-head">
+                  <div>
+                    <span class="settings-eyebrow">维护与更新</span><h3 id="settings-title-boot-start">开机自启动</h3>
+                    <p class="settings-note">Windows 登录前以管理员权限运行 CFQuant，不打开浏览器。QMT 桌面操作仍需登录 Windows。</p>
+                  </div>
+                  <button type="button" id="refreshBootStartBtn">刷新</button>
+                </div>
+                <div class="settings-stacked-form">
+                  <label class="toggle wide"><input id="bootStartEnabled" type="checkbox" disabled aria-describedby="bootStartStatus"><span>开机时启动 CFQuant</span></label>
+                  <span id="bootStartStatus" class="metric-note" role="status">正在读取任务状态…</span>
+                  <div class="form-actions"><button type="button" id="removeBootStartBtn" hidden>移除失效任务</button></div>
                 </div>
               </section>
               <section id="settings-python-environment" class="settings-section" data-settings-tab="python-environment" aria-labelledby="settings-title-python-environment" hidden>
@@ -2988,7 +3011,7 @@ else:
       </div>
       <form id="bindingForm" class="form-grid binding-dialog-form">
         <label class="field">
-          <span>账号名称 <button type="button" class="help-tooltip-trigger" aria-label="账号名称填写说明" aria-expanded="false" data-help-text="请填写一个方便识别的名称，例如“主交易账户”“信用账户”或“策略测试账户”。建议按用途或账户归属命名，并为不同账号使用不同名称。此名称用于交易监控和实例列表展示；仅修改名称无需重新绑定 QMT。">?</button></span>
+          <span>账号名称 <button type="button" class="help-tooltip-trigger" aria-label="账号名称填写说明" aria-expanded="false" data-help-text="请填写一个方便识别的名称，例如“主交易账户”“信用账户”或“策略测试账户”。建议按用途或账户归属命名，并为不同账号使用不同名称。此名称用于交易监控和实例列表展示；保存修改将重新绑定，并提示重启正在运行的 QMT。">?</button></span>
           <input id="bindingDisplayName" name="display_name" placeholder="例如：主交易账户、信用账户" autocomplete="off" required maxlength="200" aria-describedby="bindingDisplayNameHint">
           <small id="bindingDisplayNameHint" class="muted">按用途或归属命名，方便在监控中识别；请为不同账号填写不同名称。</small>
         </label>
@@ -3252,9 +3275,7 @@ else:
           </div>
           <p class="metric-note">程序可通过 cfquant.notify.send(message, account_id="资金账号") 发送自定义消息。调用时同时指定地址与平台优先，否则使用此账号配置。保存后立即生效；监控自动通知仍在监控页配置。</p>
           <div class="binding-python-runtime-actions">
-            <button id="bindingWebhookSaveBtn" type="button">仅保存推送配置</button>
             <button id="bindingWebhookClearBtn" type="button">清除已保存的推送配置</button>
-            <span id="bindingWebhookSaveStatus" class="metric-note" role="status"></span>
           </div>
         </section>
         <section id="bindingVmSettings" class="binding-runtime-settings binding-dialog-wide-row" aria-labelledby="bindingVmSettingsTitle">
@@ -3506,11 +3527,12 @@ else:
   <script src="/qmt-inner-api-data.js?v=20261106_inner_scope_01"></script>
   <script src="/api-tester.js?v=20261211_market_preview"></script>
   <script src="/python-api.js?v=20261111_notify_01"></script>
-  <script src="/trading-monitor.js?v=20261111_runtime_window_01"></script>
+  <script src="/trading-monitor.js?v=20261216_channel_load"></script>
   <script src="/navigation.js?v=web_20261108_nav_03"></script>
   <script src="/activity-log.js?v=web_20261108_logs_01"></script>
   <script src="/binding-drafts.js?v=20261206_01"></script>
-  <script src="/app.js?v=0.2.97"></script>
+  <script src="/app.js?v=0.2.99_algo"></script>
+  <script src="/algorithm-trading.js?v=20261216"></script>
   <script src="/remote-management.js?v=20261103"></script>
 </body>
 </html>

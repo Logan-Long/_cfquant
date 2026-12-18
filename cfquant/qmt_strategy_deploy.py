@@ -195,6 +195,17 @@ def qmt_is_running(root):
     return False
 
 
+def _managed_packages_intact(job):
+    roles = job.get("roles") or []
+    try:
+        return bool(roles) and all(
+            hashlib.sha256(Path(role["package_path"]).read_bytes()).hexdigest() == role.get("package_sha256")
+            for role in roles
+        )
+    except (OSError, KeyError, TypeError):
+        return False
+
+
 def _digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=True, sort_keys=True).encode("ascii")).hexdigest()
 
@@ -710,7 +721,8 @@ class QmtStrategyManager:
                 fingerprint = _digest([source_group, mode, [
                     hashlib.sha256(Path(__file__).with_name(filename).read_bytes()).hexdigest()
                     for filename in ("qmt_strategy_runtime.py", "qmt_pipe_runtime.py", "qmt_strategy_package.py", "qmt_strategy_deploy.py")]])
-                if not force and previous.get("fingerprint") == fingerprint and previous.get("enabled"):
+                if (not force and previous.get("fingerprint") == fingerprint and previous.get("enabled")
+                        and _managed_packages_intact(previous)):
                     previous["account_key"] = row["account_key"]
                     self._prepare_generation_transition(previous)
                     if previous["settings"] != settings:

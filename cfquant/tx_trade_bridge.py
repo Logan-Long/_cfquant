@@ -277,6 +277,7 @@ class TxTradeBridge(object):
             self.started_at = time.time()
         SocketTransport = self._transport_factory()
         self.tx = SocketTransport(self.ip, self.port, self.token)
+        self.tx.probe_handler = self._handle_probe
         self.tx.start_tx()
         self.tx.start_txg(self.request_channel)
         self._log(
@@ -319,12 +320,22 @@ class TxTradeBridge(object):
             count += 1
         return count
 
+    def _handle_probe(self, raw):
+        msg = loads_message(raw)
+        if not msg or msg.get('type') != 'request' or msg.get('action') not in ('cfquant.ping', 'cfquant.status'):
+            return False
+        self._handle_raw(raw)
+        return True
+
     def _handle_raw(self, raw):
         received_at = time.time()
         msg = loads_message(raw)
         if not msg or msg.get("type") != "request":
             return
         msg["_received_monotonic"] = time.perf_counter()
+        msg["_received_at"] = getattr(raw, "received_at", received_at)
+        msg["_dequeued_at"] = received_at
+        msg["_pipe_received"] = getattr(raw, "received_monotonic", None)
         request_id = msg.get("id")
         action = msg.get("action")
         client_id = msg.get("client_id") or msg.get("reply_channel")
@@ -2566,9 +2577,12 @@ class TxTradeBridge(object):
         received = msg.get("_received_monotonic")
         timing = {
             "available": True,
+            "received_at": msg.get("_received_at"), "dequeued_at": msg.get("_dequeued_at"),
             "queue_ms": round(max(0.0, started - received) * 1000, 3) if received is not None else None,
             "dispatch_at": time.time(), "native_ms": 0.0, "native_calls": [],
         }
+        if msg.get("_pipe_received") is not None:
+            timing["receive_queue_ms"] = round((received - msg["_pipe_received"]) * 1000, 3)
         msg["_response_meta"] = {"timing": {"qmt": timing}}
         # Log before calling native code too: a blocked call never reaches finally.
         self._log("account_query_start action=%s id=%s queue_ms=%s" % (action, msg.get("id"), timing["queue_ms"]))
@@ -2585,10 +2599,14 @@ class TxTradeBridge(object):
         received = msg.get("_received_monotonic")
         timing = {
             "available": True,
+            "received_at": msg.get("_received_at"), "dequeued_at": msg.get("_dequeued_at"),
+            "dispatch_at": time.time(),
             "queue_ms": round(max(0.0, started - received) * 1000, 3) if received is not None else None,
             "native_ms": 0.0, "convert_ms": 0.0,
             "native_calls": [], "fallback_used": False,
         }
+        if msg.get("_pipe_received") is not None:
+            timing["receive_queue_ms"] = round((received - msg["_pipe_received"]) * 1000, 3)
         msg["_response_meta"] = {"timing": {"qmt": timing}}
         try:
             if action == "xtdata.get_full_tick":
@@ -2599,6 +2617,7 @@ class TxTradeBridge(object):
             return self._get_market_data(params, timing=timing)
         finally:
             timing["execute_ms"] = round((time.perf_counter() - started) * 1000, 3)
+            timing["finished_at"] = time.time()
             self._log(
                 "market_timing action=%s id=%s queue_ms=%s native_ms=%.3f convert_ms=%.3f execute_ms=%.3f fallback=%s"
                 % (action, msg.get("id"), timing["queue_ms"], timing["native_ms"],
@@ -2609,6 +2628,7 @@ class TxTradeBridge(object):
         if timing is None:
             return func(*args)
         started = time.perf_counter()
+        started_at = time.time()
         succeeded = False
         try:
             result = func(*args)
@@ -2617,7 +2637,8 @@ class TxTradeBridge(object):
         finally:
             elapsed = (time.perf_counter() - started) * 1000
             timing["native_ms"] = round(timing["native_ms"] + elapsed, 3)
-            timing["native_calls"].append({"method": name, "elapsed_ms": round(elapsed, 3), "ok": succeeded})
+            timing["native_calls"].append({"method": name, "elapsed_ms": round(elapsed, 3), "ok": succeeded,
+                                           "started_at": started_at, "finished_at": time.time()})
 
     def _legacy_market_result(self, result, params, timing, native=False):
         started = time.perf_counter()

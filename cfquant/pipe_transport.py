@@ -546,14 +546,23 @@ class PipeTxClient(object):
             if self._stop_event.wait(max(0.0, self.reconnect_interval)):
                 break
 
+    class _TimedRequest(str):
+        """Keep the original wire data and the local read time together in Q."""
+
     def _read_loop(self, conn, generation):
         while self.running and not self._stop_event.is_set() and self._get_rx_state() == (conn, generation):
             raw = conn.read_frame()
             if raw is None:
                 break
+            received_at = time.time()
+            received_monotonic = time.perf_counter()
             envelope = loads_pipe_message(raw)
             if envelope:
                 payload = envelope.get("payload")
+                if envelope.get("collect_timing") and isinstance(payload, str):
+                    payload = self._TimedRequest(payload)
+                    payload.received_at = received_at
+                    payload.received_monotonic = received_monotonic
                 if isinstance(payload, str) and payload.startswith('cfquant.uplink:'):
                     self._set_quote_demand(json.loads(payload[len('cfquant.uplink:'):]))
                     continue
